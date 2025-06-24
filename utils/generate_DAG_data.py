@@ -29,7 +29,21 @@ def plot_dag(G, v):
     plt.show()
 
 
-def generate_synthetic_data(adj_matrix, v, num_samples=2000, noise_level=0.05, save_path=None):
+def generate_synthetic_data(adj_matrix, v, num_classes_dict, num_samples=2000, noise_level=0.05, cat_noise_prob=0.1, save_path=None):
+    """生成合成数据
+    
+    Args:
+        adj_matrix: 邻接矩阵，表示DAG结构
+        v: 特征类型向量，0表示连续特征，1表示分类特征
+        num_classes_dict: 分类特征的类别数字典，key为特征索引，value为类别数
+        num_samples: 样本数量
+        noise_level: 连续特征的噪声水平
+        cat_noise_prob: 分类特征的噪声概率（随机变成其他类别的概率）
+        save_path: 保存路径
+        
+    Returns:
+        pd.DataFrame: 生成的数据
+    """
     n_nodes = adj_matrix.shape[0]
     data = np.zeros((num_samples, n_nodes))
 
@@ -37,20 +51,42 @@ def generate_synthetic_data(adj_matrix, v, num_samples=2000, noise_level=0.05, s
         parents = np.where(adj_matrix[:, node] == 1)[0]
         if len(parents) == 0:
             if v[node] == 0:
+                # 连续特征：使用正态分布
                 data[:, node] = np.random.normal(loc=0.0, scale=1.0, size=num_samples)
             else:
-                data[:, node] = np.random.choice([0, 1], size=num_samples)
+                # 分类特征：确保类别平衡
+                n_classes = num_classes_dict[node]
+                data[:, node] = np.random.randint(0, n_classes, size=num_samples)
         else:
             parent_values = data[:, parents]
             weights = np.random.uniform(0.5, 1.0, size=len(parents)) * np.random.choice([-1, 1], size=len(parents))
             weighted_sum = np.dot(parent_values, weights)
             noise = noise_level * np.random.normal(loc=0.0, scale=1.0, size=num_samples)
             combined_value = weighted_sum + noise
+            
             if v[node] == 0:
+                # 连续特征：直接使用加权和加噪声
                 data[:, node] = combined_value
             else:
-                probs = 1 / (1 + np.exp(-combined_value))
-                data[:, node] = (probs > 0.5).astype(int)
+                # 分类特征：根据父节点的影响直接确定类别
+                n_classes = num_classes_dict[node]
+                
+                # 将combined_value映射到类别
+                # 使用分位数来划分区间
+                percentiles = np.linspace(0, 100, n_classes + 1)[1:-1]  # 去掉0和100
+                thresholds = np.percentile(combined_value, percentiles)
+                
+                # 根据阈值确定类别
+                data[:, node] = np.zeros(num_samples, dtype=int)
+                for i, threshold in enumerate(thresholds):
+                    data[combined_value > threshold, node] = i + 1
+                
+                # 添加分类噪声：有一定概率随机变成其他类别
+                noise_mask = np.random.random(num_samples) < cat_noise_prob
+                if np.any(noise_mask):
+                    # 对于需要添加噪声的样本，随机选择一个新的类别
+                    new_classes = np.random.randint(0, n_classes, size=np.sum(noise_mask))
+                    data[noise_mask, node] = new_classes
 
     col_names = [f'Node_{i}_{"Cont" if v[i] == 0 else "Cat"}' for i in range(n_nodes)]
     df = pd.DataFrame(data, columns=col_names)
@@ -82,14 +118,21 @@ def load_and_parse_data(csv_path):
         cat_cols: 分类特征列名列表
     """
     df = pd.read_csv(csv_path)
-    cont_cols = [col for col in df.columns if col.endswith('_Cont')]
-    cat_cols = [col for col in df.columns if col.endswith('_Cat')]
+    
+    # 按照原始顺序识别特征类型
+    cont_cols = []
+    cat_cols = []
+    for col in df.columns:
+        if col.endswith('_Cont'):
+            cont_cols.append(col)
+        elif col.endswith('_Cat'):
+            cat_cols.append(col)
 
     print(f"识别到连续特征列: {cont_cols}")
     print(f"识别到分类特征列: {cat_cols}")
     return df, cont_cols, cat_cols
 
 if __name__ == "__main__":
-    df = generate_synthetic_data(adj_matrix, v, num_samples=2000, noise_level=0.1, save_path='../raw_data/synthetic_data.csv')
+    df = generate_synthetic_data(adj_matrix, v, num_classes_dict={1: 2, 2: 5, 3: 5, 4: 5, 5: 5, 6: 5, 7: 5, 8: 5}, num_samples=5000, noise_level=0.1, cat_noise_prob=0.1, save_path='../raw_data/synthetic_data.csv')
     print(df.head())
     plot_dag(G, v)
