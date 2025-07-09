@@ -175,10 +175,10 @@ def compute_auc_score(model, data_loader, target_idx, device, v=None):
             # 存储结果
             if v is not None and target_idx < len(v) and v[target_idx] == 0:
                 # 数值型特征
-                all_pred_probs.extend(pred_probs.cpu().numpy())
+                all_pred_probs.extend(pred_probs.detach().cpu().numpy())
             else:
                 # 分类特征
-                all_pred_probs.extend(pred_probs.cpu().numpy())
+                all_pred_probs.extend(pred_probs.detach().cpu().numpy())
             
             all_targets.extend(target[:, target_idx].cpu().numpy())
     
@@ -194,8 +194,8 @@ def compute_auc_score(model, data_loader, target_idx, device, v=None):
     
     return auc
 
-def compute_loss(model, x, y, v, num_classes_dict, lambda_sparse=0.1, rho=1.0, alpha=1.0, device='cuda', 
-                prediction_target=None, prediction_idx=None, reg_coefficient=1.0, mask_positions=None, task_type='reconstruction'):
+def compute_loss(model, x, y, v, num_classes_dict, alpha=1.0, beta=1.0, device='cuda', 
+                prediction_target=None, prediction_idx=None, mask_positions=None, task_type='reconstruction'):
     """
     计算总损失，包括重建损失、稀疏性损失、DAG约束损失和预测损失（可选）
     
@@ -205,13 +205,11 @@ def compute_loss(model, x, y, v, num_classes_dict, lambda_sparse=0.1, rho=1.0, a
         y: 重建目标
         v: 特征类型向量
         num_classes_dict: 分类特征类别数字典
-        lambda_sparse: 稀疏性损失权重
-        rho: DAG约束损失权重
-        alpha: 其他权重
+        alpha: 重建损失权重
+        beta: 稀疏性和DAG损失权重
         device: 设备
         prediction_target: 预测目标标签 [B, 1] 或 None
         prediction_idx: 预测目标特征索引，None表示不进行预测
-        reg_coefficient: 正则化损失系数
         mask_positions: 被mask的位置 [B, num_masked]
         task_type: 任务类型，'reconstruction'或'prediction'
     """
@@ -223,7 +221,7 @@ def compute_loss(model, x, y, v, num_classes_dict, lambda_sparse=0.1, rho=1.0, a
         prediction = None
     
     # 计算重建损失
-    reconstruction_loss = 0.0
+    reconstruction_loss = torch.tensor(0.0, device=x.device, requires_grad=True)
     if task_type == 'reconstruction' and mask_positions is not None:
         # 只计算被mask位置的损失
         for b in range(x.size(0)):
@@ -236,43 +234,41 @@ def compute_loss(model, x, y, v, num_classes_dict, lambda_sparse=0.1, rho=1.0, a
                             loss = F.mse_loss(outputs[pos][b:b+1], target)
                         else:
                             loss = F.mse_loss(outputs[pos][b:b+1].squeeze(), target)
-                        reconstruction_loss += loss
+                        reconstruction_loss = reconstruction_loss + loss
                     else:  # 分类特征
                         loss = F.cross_entropy(outputs[pos][b:b+1], y[b:b+1, pos].long())
-                        reconstruction_loss += loss
+                        reconstruction_loss = reconstruction_loss + loss
         reconstruction_loss = reconstruction_loss / x.size(0)  # 对batch取平均
-    else:
+    elif task_type == 'reconstruction':
         # 计算所有位置的损失（向后兼容）
         for i, output in enumerate(outputs):
             if v[i] == 0:  # 连续特征
                 target = y[:, i:i+1] if output.dim() > 1 else y[:, i]
                 loss = F.mse_loss(output, target)
-                reconstruction_loss += loss
+                reconstruction_loss = reconstruction_loss + loss
             else:  # 分类特征
                 loss = F.cross_entropy(output, y[:, i].long())
-                reconstruction_loss += loss
+                reconstruction_loss = reconstruction_loss + loss
     
     # 计算稀疏性损失（使用group lasso，按每个节点的出度分组）
-    sparsity_loss = 0.0
-    for b in range(mask.size(0)):
+    sparsity_loss = torch.tensor(0.0, device=x.device, requires_grad=True)
+    if task_type == 'reconstruction':
         # 对每个节点的出边（列）做group lasso
         # 每列代表一个节点的出度，作为一个组
-        col_groups = torch.sum(torch.abs(mask[b]), dim=0)  # 每列的L1范数 [num_features]
+        col_groups = torch.sum(torch.abs(mask[0]), dim=0)  # 每列的L1范数 [num_features]
         # Group lasso: 对每列的L2范数求和
-        sparsity_loss += torch.sum(torch.sqrt(col_groups + 1e-8))  # 添加小常数避免数值问题
-    sparsity_loss = sparsity_loss / mask.size(0)  # 对batch取平均
+        sparsity_loss = torch.sum(torch.sqrt(col_groups + 1e-8))  # 添加小常数避免数值问题
     
     # 计算DAG约束损失（使用NOTEARS方法）
-    dag_loss = 0.0
-    for b in range(mask.size(0)):
-        dag_loss += notears_dag_loss(mask[b])
-    dag_loss = dag_loss / mask.size(0)  # 对batch取平均
+    dag_loss = torch.tensor(0.0, device=x.device, requires_grad=True)
+    if task_type == 'reconstruction':
+        dag_loss = notears_dag_loss(mask[0])
     
-    # 计算正则化损失（重建+稀疏+DAG）
-    regularization_loss = reg_coefficient * (reconstruction_loss + lambda_sparse * sparsity_loss + rho * dag_loss)
+    # 计算正则化损失（alpha * 重建 + beta * (稀疏 + DAG)）
+    regularization_loss = alpha * reconstruction_loss + beta * (sparsity_loss + dag_loss)
     
     # 计算预测损失（如果提供了预测目标）
-    prediction_loss = 0.0
+    prediction_loss = torch.tensor(0.0, device=x.device, requires_grad=True)
     if prediction_target is not None and prediction is not None:
         # 根据特征类型判断损失函数，而不是数据类型
         if v is not None and prediction_idx is not None and prediction_idx < len(v):
@@ -334,18 +330,17 @@ def train_msk_model(
     val_loader: DataLoader,
     v: torch.Tensor,
     num_classes_dict: Dict[int, int],
+    test_loader: DataLoader = None,  # 添加测试集参数
     # 超参数
     learning_rate: float = 1e-3,
     weight_decay: float = 1e-5,
     num_epochs: int = 30,
     patience: int = 7,
-    # DAG相关参数
-    lambda_sparse: float = 1,
-    rho: float = 2.0,
-    alpha: float = 2.0,
+    # 损失权重参数
+    alpha: float = 1.0,      # 重建损失权重
+    beta: float = 1.0,       # 稀疏性和DAG损失权重
     # 预测相关参数
     prediction_idx=None,     # 预测目标特征索引
-    reg_coefficient: float = 1.0,  # 正则化损失系数
     # 优化器参数
     optimizer_name: str = 'adam',
     scheduler_name: str = 'reduce_on_plateau',
@@ -428,6 +423,8 @@ def train_msk_model(
         'train_accuracy': [],
         'val_accuracy': [],
         'val_auc': [],  # 添加验证集AUC记录
+        'train_mse': [],  # 添加训练集MSE
+        'val_mse': [],    # 添加验证集MSE
         'mask_params': [],  # 记录mask生成器的参数
         'batch_masks': [],  # 添加mask记录
         'batch_losses': []  # 添加batch损失记录
@@ -458,14 +455,14 @@ def train_msk_model(
             
             # 训练阶段
             # 1. 先进行重建任务
-            mask_positions = generate_random_mask_positions(data.size(0), data.size(1), num_masked=2, device=device)
+            mask_positions = generate_random_mask_positions(data.size(0), data.size(1), num_masked=1, device=device)
             
             optimizer.zero_grad()
             outputs, prediction, mask = model(data, mask_positions=mask_positions, task_type='reconstruction')
             total_loss, reg_loss, pred_loss, loss_components = compute_loss(
                 model, data, target, v, num_classes_dict, 
-                lambda_sparse, rho, alpha, device,
-                batch_prediction_target, prediction_idx, reg_coefficient=reg_coefficient,
+                alpha, beta, device,
+                batch_prediction_target, prediction_idx,
                 mask_positions=mask_positions, task_type='reconstruction'
             )
             # 使用总损失进行反向传播
@@ -486,8 +483,8 @@ def train_msk_model(
                 outputs_pred, prediction_pred, mask_pred = model(data, target_idx=prediction_idx, task_type='prediction')
                 total_loss_pred, reg_loss_pred, pred_loss_pred, loss_components_pred = compute_loss(
                     model, data, target, v, num_classes_dict, 
-                    lambda_sparse, rho, alpha, device,
-                    batch_prediction_target, prediction_idx, reg_coefficient=reg_coefficient,
+                    alpha, beta, device,
+                    batch_prediction_target, prediction_idx,
                     task_type='prediction'
                 )
                 # 只使用预测损失进行反向传播
@@ -506,7 +503,7 @@ def train_msk_model(
                           f'Pred Loss: {pred_loss.item():.6f}')
             
             # 每100个batch保存一次中间数据
-            if batch_idx % 100 == 0 and save_dir:
+            if batch_idx % 1000 == 0 and save_dir:
                 np.savez(
                     log_dir / f'batch_logs_epoch_{epoch}_batch_{batch_idx}.npz',
                     mask=mask.detach().cpu().numpy(),
@@ -551,8 +548,8 @@ def train_msk_model(
                 outputs, prediction, mask = model(data, target_idx=prediction_idx, task_type='prediction')
                 total_loss, reg_loss, pred_loss, loss_components = compute_loss(
                     model, data, target, v, num_classes_dict, 
-                    lambda_sparse, rho, alpha, device,
-                    batch_prediction_target, prediction_idx, reg_coefficient=reg_coefficient,
+                    alpha, beta, device,
+                    batch_prediction_target, prediction_idx,
                     task_type='prediction'
                 )
                 val_loss += total_loss.item()
@@ -596,7 +593,7 @@ def train_msk_model(
                     val_total += target_values.size(0)
                     
                     # 存储AUC计算所需的数据
-                    all_val_pred_probs.extend(pred_probs.cpu().numpy())
+                    all_val_pred_probs.extend(pred_probs.detach().cpu().numpy())
                     all_val_targets.extend(target_values.cpu().numpy())
         
         val_loss /= len(val_loader)
@@ -609,12 +606,24 @@ def train_msk_model(
         # 计算验证集准确率和AUC（如果有预测任务）
         val_accuracy = 0.0
         val_auc = 0.0
+        val_mse = 0.0  # 添加MSE用于回归任务
         if prediction_idx is not None:
-            val_accuracy = val_correct / val_total if val_total > 0 else 0.0
+            # 判断任务类型
+            is_regression = v is not None and prediction_idx < len(v) and v[prediction_idx] == 0
             
-            # 计算验证集AUC
-            all_val_targets = np.array(all_val_targets)
-            all_val_pred_probs = np.array(all_val_pred_probs)
+            if is_regression:
+                # 回归任务：计算MSE
+                from sklearn.metrics import mean_squared_error
+                val_mse = mean_squared_error(all_val_targets, all_val_pred_probs)
+                val_accuracy = 0.0  # 回归任务没有准确率概念
+                val_auc = 0.0       # 回归任务没有AUC概念
+            else:
+                # 分类任务：计算准确率和AUC
+                val_accuracy = val_correct / val_total if val_total > 0 else 0.0
+                
+                # 计算验证集AUC
+                all_val_targets = np.array(all_val_targets)
+                all_val_pred_probs = np.array(all_val_pred_probs)
             
             try:
                 from sklearn.metrics import roc_auc_score
@@ -624,9 +633,13 @@ def train_msk_model(
         
         # 计算训练集准确率（如果有预测任务）
         train_accuracy = 0.0
+        train_mse = 0.0  # 添加训练集MSE
         if prediction_idx is not None:
             train_correct = 0
             train_total = 0
+            all_train_targets = []
+            all_train_pred_probs = []
+            
             for data, target in train_loader:
                 data, target = data.to(device), target.to(device)
                 outputs, prediction, mask = model(data, target_idx=prediction_idx, task_type='prediction')
@@ -638,10 +651,12 @@ def train_msk_model(
                     target_type = v[prediction_idx]
                     if target_type == 0:  # 数值型特征
                         pred_classes = pred
+                        pred_probs = pred
                     else:  # 分类特征
                         if pred.dim() > 1 and pred.size(-1) > 1:
                             # 多值输出 [B, 2]，使用argmax获取类别
                             pred_classes = pred.argmax(dim=-1)
+                            pred_probs = torch.softmax(pred, dim=-1)[:, 1]
                         else:
                             # 单值输出，使用sigmoid
                             pred_probs = torch.sigmoid(pred)
@@ -650,13 +665,29 @@ def train_msk_model(
                     # 默认按分类处理
                     if pred.dim() > 1 and pred.size(-1) > 1:
                         pred_classes = pred.argmax(dim=-1)
+                        pred_probs = torch.softmax(pred, dim=-1)[:, 1]
                     else:
                         pred_probs = torch.sigmoid(pred)
                         pred_classes = (pred_probs > 0.5).long().view(-1)
                 
                 train_correct += (pred_classes == target_values).sum().item()
                 train_total += target_values.size(0)
-            train_accuracy = train_correct / train_total if train_total > 0 else 0.0
+                
+                # 存储用于MSE计算的数据
+                all_train_targets.extend(target_values.cpu().numpy())
+                all_train_pred_probs.extend(pred_probs.detach().cpu().numpy())
+            
+            # 判断任务类型并计算相应指标
+            is_regression = v is not None and prediction_idx < len(v) and v[prediction_idx] == 0
+            if is_regression:
+                # 回归任务：计算MSE
+                from sklearn.metrics import mean_squared_error
+                train_mse = mean_squared_error(all_train_targets, all_train_pred_probs)
+                train_accuracy = 0.0  # 回归任务没有准确率概念
+            else:
+                # 分类任务：计算准确率
+                train_accuracy = train_correct / train_total if train_total > 0 else 0.0
+                train_mse = 0.0  # 分类任务没有MSE概念
         
         # 更新学习率
         if scheduler_name.lower() == 'reduce_on_plateau':
@@ -677,17 +708,41 @@ def train_msk_model(
         history['train_accuracy'].append(train_accuracy)
         history['val_accuracy'].append(val_accuracy)
         history['val_auc'].append(val_auc)
+        history['train_mse'].append(train_mse)  # 添加训练集MSE
+        history['val_mse'].append(val_mse)      # 添加验证集MSE
         history['mask_params'].append(current_params)
+        
+        # 测试集评估（如果提供了测试集）
+        test_results = None
+        if test_loader is not None and prediction_idx is not None:
+            test_results = evaluate_test_set(model, test_loader, prediction_idx, device, v)
         
         # 打印训练信息
         if prediction_idx is not None:
-            logger.info(f'Epoch: {epoch}\t'
-                       f'Train Loss: {train_loss:.6f}\t'
-                       f'Val Loss: {val_loss:.6f}\t'
-                       f'Train Acc: {train_accuracy:.4f}\t'
-                       f'Val Acc: {val_accuracy:.4f}\t'
-                       f'Val AUC: {val_auc:.4f}\t'
-                       f'Pred Loss: {epoch_pred_loss:.6f}')
+            # 判断任务类型
+            is_regression = v is not None and prediction_idx < len(v) and v[prediction_idx] == 0
+            
+            if is_regression:
+                # 回归任务输出
+                test_info = f'Test MSE: {test_results["mse"]:.6f}' if test_results else ''
+                logger.info(f'Epoch: {epoch}\t'
+                            f'Train Loss: {train_loss:.6f}\t'
+                            f'Val Loss: {val_loss:.6f}\t'
+                            f'Train MSE: {train_mse:.6f}\t'
+                            f'Val MSE: {val_mse:.6f}\t'
+                            f'Pred Loss: {epoch_pred_loss:.6f}\t'
+                            f'{test_info}')
+            else:
+                # 分类任务输出
+                test_info = f'Test Acc: {test_results["acc"]:.4f} Test AUC: {test_results["auc"]:.4f}' if test_results else ''
+                logger.info(f'Epoch: {epoch}\t'
+                            f'Train Loss: {train_loss:.6f}\t'
+                            f'Val Loss: {val_loss:.6f}\t'
+                            f'Train Acc: {train_accuracy:.4f}\t'
+                            f'Val Acc: {val_accuracy:.4f}\t'
+                            f'Val AUC: {val_auc:.4f}\t'
+                            f'Pred Loss: {epoch_pred_loss:.6f}\t'
+                            f'{test_info}')
         else:
             logger.info(f'Epoch: {epoch}\t'
                        f'Train Loss: {train_loss:.6f}\t'
@@ -724,3 +779,92 @@ def train_msk_model(
         model.load_state_dict(checkpoint['model_state_dict'])
     
     return model, history 
+
+def evaluate_test_set(model, test_loader, target_idx, device, v=None):
+    """
+    评估测试集性能，返回AUC、ACC（分类）或MSE（回归）
+    
+    Args:
+        model: 模型
+        test_loader: 测试数据加载器
+        target_idx: 目标特征索引
+        device: 设备
+        v: 特征类型向量，用于判断目标特征类型
+    
+    Returns:
+        dict: 包含测试指标的字典
+    """
+    model.eval()
+    all_targets = []
+    all_pred_probs = []
+    all_pred_classes = []
+    
+    with torch.no_grad():
+        for data, target in test_loader:
+            data, target = data.to(device), target.to(device)
+            
+            # 获取预测结果
+            outputs, prediction, mask = model(data, target_idx=target_idx, task_type='prediction')
+            pred = prediction.squeeze(-1)
+            target_values = target[:, target_idx]
+            
+            # 根据目标特征类型处理预测结果
+            if v is not None and target_idx < len(v):
+                target_type = v[target_idx]
+                if target_type == 0:  # 数值型特征 - 回归
+                    pred_probs = pred
+                    pred_classes = pred  # 回归任务没有类别概念
+                else:  # 分类特征
+                    if pred.dim() > 1 and pred.size(-1) > 1:
+                        # 多分类情况
+                        pred_probs = torch.softmax(pred, dim=-1)[:, 1]  # 取类别1的概率
+                        pred_classes = pred.argmax(dim=-1)
+                    else:
+                        # 二分类情况
+                        pred_probs = torch.sigmoid(pred) if pred.size(-1) == 1 else pred
+                        pred_classes = (pred_probs > 0.5).long().view(-1)
+            else:
+                # 默认按分类处理
+                if pred.dim() > 1 and pred.size(-1) > 1:
+                    pred_probs = torch.softmax(pred, dim=-1)[:, 1]
+                    pred_classes = pred.argmax(dim=-1)
+                else:
+                    pred_probs = torch.sigmoid(pred) if pred.size(-1) == 1 else pred
+                    pred_classes = (pred_probs > 0.5).long().view(-1)
+            
+            # 存储结果
+            all_pred_probs.extend(pred_probs.detach().cpu().numpy())
+            all_pred_classes.extend(pred_classes.detach().cpu().numpy())
+            all_targets.extend(target_values.cpu().numpy())
+    
+    all_targets = np.array(all_targets)
+    all_pred_probs = np.array(all_pred_probs)
+    all_pred_classes = np.array(all_pred_classes)
+    
+    # 判断任务类型
+    is_regression = v is not None and target_idx < len(v) and v[target_idx] == 0
+    
+    results = {}
+    
+    if is_regression:
+        # 回归任务：计算MSE
+        from sklearn.metrics import mean_squared_error
+        mse = mean_squared_error(all_targets, all_pred_probs)
+        results['mse'] = mse
+        results['auc'] = 0.0  # 回归任务没有AUC
+        results['acc'] = 0.0  # 回归任务没有准确率
+    else:
+        # 分类任务：计算AUC和准确率
+        try:
+            from sklearn.metrics import roc_auc_score, accuracy_score
+            auc = roc_auc_score(all_targets, all_pred_probs)
+            acc = accuracy_score(all_targets, all_pred_classes)
+        except Exception:
+            auc = 0.0
+            acc = 0.0
+        
+        results['auc'] = auc
+        results['acc'] = acc
+        results['mse'] = 0.0  # 分类任务没有MSE
+    
+    return results 

@@ -5,6 +5,9 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from models.causal_attention_msk_model import CausalAttentionMskModel
 from datasets.creditcard_dataset import load_creditcard_reconstruct_dataset
 from datasets.synthetic_dataset import load_synthetic_reconstruct_dataset
+from datasets.adult_dataset import load_adult_reconstruct_dataset
+from datasets.cardio_dataset import load_cardio_reconstruct_dataset
+from datasets.diamonds_dataset import load_diamonds_reconstruct_dataset
 from torch.utils.data import DataLoader, random_split
 from utils.train_msk_utils import train_msk_model
 import logging
@@ -13,6 +16,7 @@ import torch.nn.functional as F
 import numpy as np
 from models.mask_generators import MaskGenerator, GumbelSoftmaxMaskGenerator, SigmoidMaskGenerator
 from sklearn.metrics import accuracy_score, precision_recall_fscore_support, roc_auc_score
+import argparse
 
 print(f"PyTorch版本: {torch.__version__}")
 
@@ -72,12 +76,12 @@ def evaluate_prediction_accuracy(model, data_loader, target_idx, device, v=None)
             # 存储结果
             if v is not None and target_idx < len(v) and v[target_idx] == 0:
                 # 数值型特征
-                all_pred_probs.extend(pred_values.cpu().numpy())
-                all_predictions.extend(pred_values.cpu().numpy())
+                all_pred_probs.extend(pred_values.detach().cpu().numpy())
+                all_predictions.extend(pred_values.detach().cpu().numpy())
             else:
                 # 分类特征
-                all_pred_probs.extend(pred_probs.cpu().numpy())
-                all_predictions.extend(pred_labels.cpu().numpy())
+                all_pred_probs.extend(pred_probs.detach().cpu().numpy())
+                all_predictions.extend(pred_labels.detach().cpu().numpy())
             
             all_targets.extend(target[:, target_idx].cpu().numpy())
     
@@ -122,7 +126,18 @@ def evaluate_prediction_accuracy(model, data_loader, target_idx, device, v=None)
             'auc': auc
         }
 
-def test_causal_attention_msk_model():
+def test_causal_attention_msk_model(prefix="", dataset="creditcard", num_heads=4, num_layers=1, gpu_id=-1,
+                                   learning_rate=1e-4, weight_decay=1e-5, num_epochs=100, patience=10,
+                                   alpha=1.0, beta=1.0,
+                                   optimizer_name='adam', scheduler_name='reduce_on_plateau',
+                                   d_model=64, dropout=0.1, batch_size=128):
+    """
+    测试因果注意力MSK模型
+    
+    Args:
+        prefix (str): 结果文件的前缀，用于区分不同的实验
+        dataset (str): 数据集选择，支持 "creditcard" 或 "synthetic"
+    """
     # 设置随机种子，确保结果可复现
     torch.manual_seed(42)
     np.random.seed(42)
@@ -132,12 +147,38 @@ def test_causal_attention_msk_model():
     logger = logging.getLogger(__name__)
     
     # 设置设备
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    if torch.cuda.is_available():
+        device = torch.device(f'cuda:{gpu_id}' if gpu_id >= 0 else 'cuda')
+        # 设置默认GPU
+        if gpu_id >= 0:
+            torch.cuda.set_device(gpu_id)
+    else:
+        device = torch.device('cpu')
     logger.info(f"使用设备: {device}")
+    if torch.cuda.is_available():
+        logger.info(f"GPU数量: {torch.cuda.device_count()}")
+        logger.info(f"当前GPU: {torch.cuda.current_device()}")
+        logger.info(f"GPU名称: {torch.cuda.get_device_name()}")
     
-    # 加载数据集
-    logger.info("加载信用卡数据集...")
-    dataset, v, num_classes_dict = load_creditcard_reconstruct_dataset()
+    # 根据参数选择数据集
+    logger.info(f"加载数据集: {dataset}")
+    if dataset.lower() == "creditcard":
+        dataset_obj, v, num_classes_dict = load_creditcard_reconstruct_dataset()
+        dataset_name = "CreditCard"
+    elif dataset.lower() == "synthetic":
+        dataset_obj, v, num_classes_dict = load_synthetic_reconstruct_dataset()
+        dataset_name = "Synthetic"
+    elif dataset.lower() == "adult":
+        dataset_obj, v, num_classes_dict = load_adult_reconstruct_dataset()
+        dataset_name = "Adult"
+    elif dataset.lower() == "cardio":
+        dataset_obj, v, num_classes_dict = load_cardio_reconstruct_dataset()
+        dataset_name = "Cardio"
+    elif dataset.lower() == "diamonds":
+        dataset_obj, v, num_classes_dict = load_diamonds_reconstruct_dataset()
+        dataset_name = "Diamonds"
+    else:
+        raise ValueError(f"不支持的数据集: {dataset}，支持的数据集: creditcard, synthetic, adult, cardio, diamonds")
     
     # 确保v是torch.Tensor类型并移到正确的设备上
     if not isinstance(v, torch.Tensor):
@@ -145,13 +186,14 @@ def test_causal_attention_msk_model():
     v = v.to(device)
     
     # 打印数据集信息
-    logger.info(f"数据集大小: {len(dataset)}")
+    logger.info(f"数据集: {dataset_name}")
+    logger.info(f"数据集大小: {len(dataset_obj)}")
     logger.info(f"特征类型向量 v: {v}")
     logger.info(f"v的形状: {v.shape}")
     logger.info(f"分类特征类别数: {num_classes_dict}")
     
     # 获取一个样本查看维度
-    sample_x, sample_y = dataset[0]
+    sample_x, sample_y = dataset_obj[0]
     logger.info(f"样本输入形状: {sample_x.shape}")
     logger.info(f"样本目标形状: {sample_y.shape}")
     
@@ -160,12 +202,12 @@ def test_causal_attention_msk_model():
     logger.info(f"预测目标索引: {target_idx}")
     
     # 第一步：按8:2比例顺序划分训练集和测试集
-    total_size = len(dataset)
+    total_size = len(dataset_obj)
     train_test_split_idx = int(0.8 * total_size)
     
     # 按顺序截取：前80%为训练集，后20%为测试集
-    train_and_val_dataset = torch.utils.data.Subset(dataset, range(0, train_test_split_idx))
-    test_dataset = torch.utils.data.Subset(dataset, range(train_test_split_idx, total_size))
+    train_and_val_dataset = torch.utils.data.Subset(dataset_obj, range(0, train_test_split_idx))
+    test_dataset = torch.utils.data.Subset(dataset_obj, range(train_test_split_idx, total_size))
     
     # 第二步：从训练集中随机取20%作为验证集
     train_val_size = len(train_and_val_dataset)
@@ -175,9 +217,9 @@ def test_causal_attention_msk_model():
     train_dataset, val_dataset = random_split(train_and_val_dataset, [train_size, val_size])
     
     # 创建数据加载器
-    train_loader = DataLoader(train_dataset, batch_size=32, shuffle=True)
-    val_loader = DataLoader(val_dataset, batch_size=32, shuffle=False)
-    test_loader = DataLoader(test_dataset, batch_size=32, shuffle=False)
+    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
+    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
+    test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
     
     logger.info(f"原始数据集大小: {total_size}")
     logger.info(f"训练集大小: {len(train_dataset)} ({len(train_dataset)/total_size*100:.1f}%)")
@@ -192,18 +234,25 @@ def test_causal_attention_msk_model():
         initial_threshold=0.2,
         final_threshold=0.2,
         threshold_multiplier=1.1
-    )
+    ).to(device)
     
     # 初始化模型
     logger.info("\n初始化因果注意力MSK模型...")
     model = CausalAttentionMskModel(
         v=v,  # 特征类型向量
-        num_classes_dict=num_classes_dict,  # 分类特征类别数
-        d_model=64,  # 隐藏层维度
-        dropout=0.1,  # dropout率
-        share_embedding=True,  # 是否共享编码器和解码器的参数
-        mask_generator=mask_generator  # 使用SigmoidMaskGenerator
-    ).to(device)  # 将模型移到正确的设备上
+        num_classes_dict=num_classes_dict,
+        d_model=d_model,
+        num_heads=num_heads,  # 使用传入的参数
+        num_layers=num_layers,  # 使用传入的参数
+        dropout=dropout,
+        share_embedding=True,
+        mask_generator=mask_generator,
+        target_idx=target_idx
+    ).to(device)
+    
+    logger.info(f"模型参数数量: {sum(p.numel() for p in model.parameters()):,}")
+    logger.info(f"多头注意力头数: {num_heads}")
+    logger.info(f"Transformer层数: {num_layers}")
     
     # 训练模型
     logger.info("\n开始训练模型...")
@@ -213,25 +262,24 @@ def test_causal_attention_msk_model():
         val_loader=val_loader,
         v=v,
         num_classes_dict=num_classes_dict,
+        test_loader=test_loader,  # 添加测试集参数
         # 预测相关参数
         prediction_idx=target_idx,
-        reg_coefficient=0.1,  # 正则化损失系数，可以调节
         # 训练参数
-        learning_rate=1e-3,
-        weight_decay=1e-5,
-        num_epochs=100,
-        patience=10,
-        # DAG相关参数
-        lambda_sparse=5e-4,
-        rho=0.001,
-        alpha=1,
+        learning_rate=learning_rate,
+        weight_decay=weight_decay,
+        num_epochs=num_epochs,
+        patience=patience,
+        # 损失权重参数
+        alpha=alpha,
+        beta=beta,
         # 优化器参数
-        optimizer_name='adam',
-        scheduler_name='reduce_on_plateau',
+        optimizer_name=optimizer_name,
+        scheduler_name=scheduler_name,
         # 其他参数
         device=device,
-        save_dir='checkpoints_causal_msk',  # 保存模型到新目录
-        log_interval=5
+        save_dir=f'checkpoints_causal_msk_{prefix}' if prefix else 'checkpoints_causal_msk',  # 保存模型到新目录
+        log_interval=100
     )
     
     # 评估模型性能
@@ -287,6 +335,11 @@ def test_causal_attention_msk_model():
         logger.info(f"  F1分数: {test_metrics['f1_score']:.4f}")
         logger.info(f"  AUC: {test_metrics['auc']:.4f}")
     
+    # 构建文件名（添加前缀）
+    curves_filename = f"{prefix}_causal_attention_msk_training_curves.png" if prefix else "causal_attention_msk_training_curves.png"
+    mask_filename = f"{prefix}_causal_attention_msk_mask.png" if prefix else "causal_attention_msk_mask.png"
+    results_filename = f"{prefix}_causal_attention_msk_results.txt" if prefix else "causal_attention_msk_results.txt"
+    
     # 绘制训练曲线
     plt.figure(figsize=(15, 10))
     
@@ -340,7 +393,7 @@ def test_causal_attention_msk_model():
     plt.legend()
     
     plt.tight_layout()
-    plt.savefig('causal_attention_msk_training_curves.png')
+    plt.savefig(curves_filename)
     plt.close()
     
     # 获取最终的因果mask
@@ -353,10 +406,10 @@ def test_causal_attention_msk_model():
     plt.figure(figsize=(10, 8))
     plt.imshow(causal_mask, cmap='viridis')
     plt.colorbar()
-    plt.title('因果掩码矩阵 (MSK版本)')
+    plt.title(f'因果掩码矩阵 (MSK版本) - {dataset_name}')
     plt.xlabel('特征索引')
     plt.ylabel('特征索引')
-    plt.savefig('causal_attention_msk_mask.png')
+    plt.savefig(mask_filename)
     plt.close()
     
     # 保存评估结果
@@ -367,10 +420,14 @@ def test_causal_attention_msk_model():
         'causal_mask_sparsity': (causal_mask > 0.5).mean(),
         'target_idx': target_idx,
         'model_config': {
-            'd_model': 64,
-            'dropout': 0.1,
+            'd_model': d_model,
+            'num_heads': num_heads,
+            'num_layers': num_layers,
+            'dropout': dropout,
             'share_embedding': True
-        }
+        },
+        'dataset': dataset_name,
+        'prefix': prefix
     }
     
     logger.info(f"\n最终结果总结:")
@@ -387,9 +444,11 @@ def test_causal_attention_msk_model():
     logger.info(f"因果掩码稀疏度: {(causal_mask > 0.5).mean():.4f}")
     
     # 保存最终结果到文件
-    with open('causal_attention_msk_results.txt', 'w', encoding='utf-8') as f:
-        f.write("因果注意力MSK模型评估结果\n")
+    with open(results_filename, 'w', encoding='utf-8') as f:
+        f.write(f"因果注意力MSK模型评估结果 - {dataset_name}\n")
         f.write("=" * 50 + "\n")
+        f.write(f"实验前缀: {prefix if prefix else '无'}\n")
+        f.write(f"数据集: {dataset_name}\n")
         f.write(f"任务类型: {task_type}\n")
         f.write(f"数据集划分方式:\n")
         f.write(f"  1. 按8:2比例顺序划分训练集和测试集\n")
@@ -410,10 +469,108 @@ def test_causal_attention_msk_model():
             f.write(f"  {metric}: {value:.4f}\n")
         f.write(f"\n因果掩码稀疏度: {(causal_mask > 0.5).mean():.4f}\n")
     
-    logger.info(f"\n详细结果已保存到: causal_attention_msk_results.txt")
+    logger.info(f"\n详细结果已保存到: {results_filename}")
     
     return results
 
 if __name__ == "__main__":
-    results = test_causal_attention_msk_model()
+    # 创建命令行参数解析器
+    parser = argparse.ArgumentParser(description='Causal attention MSK测试')
+    
+    # 基本参数
+    parser.add_argument('--prefix', type=str, default='', 
+                       help='结果文件的前缀，用于区分不同的实验（默认：无前缀）')
+    parser.add_argument('--dataset', type=str, default='cardio',
+                       choices=['creditcard', 'synthetic', 'adult', 'cardio', 'diamonds'],
+                       help='选择数据集：creditcard, synthetic, adult, cardio, diamonds（默认：cardio）')
+    parser.add_argument('--gpu_id', type=int, default=-1, 
+                       help='指定GPU编号，-1表示使用默认GPU，-2表示强制使用CPU（默认：-1）')
+    
+    # 模型架构参数
+    parser.add_argument('--d_model', type=int, default=64, 
+                       help='模型维度（默认：64）')
+    parser.add_argument('--num_heads', type=int, default=4, 
+                       help='多头注意力的头数（默认：4）')
+    parser.add_argument('--num_layers', type=int, default=1, 
+                       help='Transformer层数（默认：1）')
+    parser.add_argument('--dropout', type=float, default=0.1, 
+                       help='Dropout率（默认：0.1）')
+    
+    # 训练参数
+    parser.add_argument('--learning_rate', type=float, default=1e-4,
+                       help='学习率（默认：1e-3）')
+    parser.add_argument('--weight_decay', type=float, default=1e-5, 
+                       help='权重衰减（默认：1e-5）')
+    parser.add_argument('--num_epochs', type=int, default=100, 
+                       help='训练轮数（默认：100）')
+    parser.add_argument('--patience', type=int, default=10, 
+                       help='早停耐心值（默认：10）')
+    parser.add_argument('--batch_size', type=int, default=128,
+                       help='批次大小（默认：32）')
+    
+    # 优化器参数
+    parser.add_argument('--optimizer', type=str, default='adam', 
+                       choices=['adam', 'sgd'],
+                       help='优化器选择：adam, sgd（默认：adam）')
+    parser.add_argument('--scheduler', type=str, default='reduce_on_plateau', 
+                       choices=['reduce_on_plateau', 'cosine'],
+                       help='学习率调度器：reduce_on_plateau, cosine（默认：reduce_on_plateau）')
+    
+    # 损失权重参数
+    parser.add_argument('--alpha', type=float, default=1.0, 
+                       help='重建损失权重（默认：1.0）')
+    parser.add_argument('--beta', type=float, default=1.0, 
+                       help='稀疏性和DAG损失权重（默认：1.0）')
+    
+    # 解析命令行参数
+    args = parser.parse_args()
+    
+    print("=" * 60)
+    print("Causal Attention MSK Model 实验配置")
+    print("=" * 60)
+    print(f"实验前缀: {args.prefix if args.prefix else '无'}")
+    print(f"数据集: {args.dataset}")
+    print(f"GPU编号: {args.gpu_id}")
+    print("-" * 30)
+    print("模型架构参数:")
+    print(f"  模型维度: {args.d_model}")
+    print(f"  多头注意力头数: {args.num_heads}")
+    print(f"  Transformer层数: {args.num_layers}")
+    print(f"  Dropout率: {args.dropout}")
+    print("-" * 30)
+    print("训练参数:")
+    print(f"  学习率: {args.learning_rate}")
+    print(f"  权重衰减: {args.weight_decay}")
+    print(f"  训练轮数: {args.num_epochs}")
+    print(f"  早停耐心值: {args.patience}")
+    print(f"  批次大小: {args.batch_size}")
+    print("-" * 30)
+    print("优化器参数:")
+    print(f"  优化器: {args.optimizer}")
+    print(f"  调度器: {args.scheduler}")
+    print("-" * 30)
+    print("损失权重参数:")
+    print(f"  重建损失权重 (alpha): {args.alpha}")
+    print(f"  稀疏性和DAG损失权重 (beta): {args.beta}")
+    print("=" * 60)
+    
+    # 运行测试
+    results = test_causal_attention_msk_model(
+        prefix=args.prefix, 
+        dataset=args.dataset, 
+        num_heads=args.num_heads, 
+        num_layers=args.num_layers,
+        gpu_id=args.gpu_id,
+        learning_rate=args.learning_rate,
+        weight_decay=args.weight_decay,
+        num_epochs=args.num_epochs,
+        patience=args.patience,
+        alpha=args.alpha,
+        beta=args.beta,
+        optimizer_name=args.optimizer,
+        scheduler_name=args.scheduler,
+        d_model=args.d_model,
+        dropout=args.dropout,
+        batch_size=args.batch_size
+    )
     print("Causal Attention MSK Model test completed!")

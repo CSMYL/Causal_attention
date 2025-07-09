@@ -50,12 +50,14 @@ class Linear(nn.Module):
 class DecodingEmbedding(nn.Module):
     """
     解码层：共享参数时，使用编码器embedding的转置作为输出层权重。
+    支持处理经过偏移调整的分类特征ID。
     """
-    def __init__(self, encoder_embedding, num_classes_dict, cat_idx):
+    def __init__(self, encoder_embedding, num_classes_dict, cat_idx, cat_offsets=None):
         super().__init__()
         self.embedding = encoder_embedding.embedding  # nn.Embedding实例
         self.num_classes_dict = num_classes_dict
         self.cat_idx = cat_idx
+        self.cat_offsets = cat_offsets or {}
 
     def forward(self, x):
         # x: [B, F, D]，输出: 每个特征对应其类别数的输出
@@ -65,8 +67,10 @@ class DecodingEmbedding(nn.Module):
         for i, idx in enumerate(self.cat_idx):
             # 获取当前特征的类别数
             n_class = self.num_classes_dict.get(idx.item(), 10)
-            # 对当前特征进行线性变换
-            out = torch.matmul(x[:, i, :], self.embedding.weight[:n_class, :].T)  # [B, n_class]
+            # 获取当前特征的偏移量
+            offset = self.cat_offsets.get(idx.item(), 0)
+            # 对当前特征进行线性变换，使用对应的embedding权重范围
+            out = torch.matmul(x[:, i, :], self.embedding.weight[offset:offset+n_class, :].T)  # [B, n_class]
             outputs.append(out)
         return outputs
 
@@ -80,12 +84,7 @@ class DecodingUciEmbedding(nn.Module):
 
     def forward(self, x):
         # x: [B, F, D]，输出: [B, F]
-        # 用embedding.T作为线性层权重
-        # 对每个特征分别进行解码
-        B, F, D = x.shape
-        outputs = []
-        for i in range(F):
-            # 对每个特征进行线性变换
-            out = torch.matmul(x[:, i, :], self.embedding[i:i+1, :].T)  # [B, 1]
-            outputs.append(out.squeeze(-1))  # [B]
-        return torch.stack(outputs, dim=1)  # [B, F]
+        # 使用einsum进行高效的批量矩阵乘法
+        # [B, F, D] × [F, D] -> [B, F]
+        outputs = torch.einsum('bfd,fd->bf', x, self.embedding)
+        return outputs

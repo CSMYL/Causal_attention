@@ -176,7 +176,6 @@ class SigmoidMaskGenerator(MaskGenerator):
         """
         # 应用sigmoid函数
         mask = torch.sigmoid(mask_logits)
-        # mask = mask_logits
         # 强制对角线为0
         mask = mask * self._get_diag_mask(mask_logits.device)
         
