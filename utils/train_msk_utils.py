@@ -7,6 +7,7 @@ from typing import Dict, List, Tuple, Optional
 import logging
 from pathlib import Path
 import torch.nn.functional as F
+import time
 
 class EarlyStopping:
     """早停机制"""
@@ -39,6 +40,56 @@ class EarlyStopping:
         else:
             self.best_loss = current_loss
             self.counter = 0
+
+def get_nodes_at_distance(adj_matrix, target_idx, max_distance=3, threshold=0.45):
+    """
+    计算到target距离为1、2、3的节点
+    
+    Args:
+        adj_matrix: [num_features, num_features] 邻接矩阵
+        target_idx: 目标节点索引
+        max_distance: 最大距离
+        threshold: 阈值，用于二值化邻接矩阵
+        
+    Returns:
+        dict: {0: [target], 1: [节点列表], 2: [节点列表], 3: [节点列表]}
+    """
+    # 以threshold为阈值处理mask矩阵
+    binary_adj = (adj_matrix > threshold).float()
+    
+    num_features = adj_matrix.shape[0]
+    distances = {i: [] for i in range(max_distance + 1)}  # 包含距离0
+    
+    # 记录已访问的节点，避免重复计算（包括target本身）
+    visited_nodes = {target_idx}
+    
+    # 使用累积方式计算各距离的节点
+    adj_power = binary_adj  # 初始为A^1
+    
+    for dist in range(1, max_distance + 1):
+        if dist == 1:
+            # 距离为1的节点：直接邻居
+            dist_candidates = adj_power[:, target_idx].nonzero(as_tuple=True)[0]
+        else:
+            # 累积计算A^dist
+            adj_power = torch.mm(adj_power, binary_adj)
+            
+            # 获取可达的节点
+            dist_candidates = adj_power[:, target_idx].nonzero(as_tuple=True)[0]
+        
+        # 排除已访问的节点（在GPU上操作）
+        dist_nodes = []
+        for node in dist_candidates:
+            if node.item() not in visited_nodes:
+                dist_nodes.append(node.item())
+                visited_nodes.add(node.item())
+        
+        distances[dist] = dist_nodes
+    
+    # 设置target的距离为0
+    distances[0] = [target_idx]
+    
+    return distances
 
 def notears_dag_loss(adj_matrix):
     """计算NOTEARS DAG约束损失，使用CASTLE的方法
@@ -194,8 +245,8 @@ def compute_auc_score(model, data_loader, target_idx, device, v=None):
     
     return auc
 
-def compute_loss(model, x, y, v, num_classes_dict, alpha=1.0, beta=1.0, device='cuda', 
-                prediction_target=None, prediction_idx=None, mask_positions=None, task_type='reconstruction'):
+def compute_loss(model, x, y, v, num_classes_dict, alpha=1.0, beta=1.0, regression_weight=1.0, device='cuda', 
+                prediction_target=None, prediction_idx=None, mask_positions=None, task_type='reconstruction', mask=None):
     """
     计算总损失，包括重建损失、稀疏性损失、DAG约束损失和预测损失（可选）
     
@@ -207,6 +258,7 @@ def compute_loss(model, x, y, v, num_classes_dict, alpha=1.0, beta=1.0, device='
         num_classes_dict: 分类特征类别数字典
         alpha: 重建损失权重
         beta: 稀疏性和DAG损失权重
+        regression_weight: 回归任务损失权重，用于平衡回归和分类任务的量纲差距
         device: 设备
         prediction_target: 预测目标标签 [B, 1] 或 None
         prediction_idx: 预测目标特征索引，None表示不进行预测
@@ -234,6 +286,8 @@ def compute_loss(model, x, y, v, num_classes_dict, alpha=1.0, beta=1.0, device='
                             loss = F.mse_loss(outputs[pos][b:b+1], target)
                         else:
                             loss = F.mse_loss(outputs[pos][b:b+1].squeeze(), target)
+                        # 为回归任务添加权重
+                        loss = loss * regression_weight
                         reconstruction_loss = reconstruction_loss + loss
                     else:  # 分类特征
                         loss = F.cross_entropy(outputs[pos][b:b+1], y[b:b+1, pos].long())
@@ -245,6 +299,8 @@ def compute_loss(model, x, y, v, num_classes_dict, alpha=1.0, beta=1.0, device='
             if v[i] == 0:  # 连续特征
                 target = y[:, i:i+1] if output.dim() > 1 else y[:, i]
                 loss = F.mse_loss(output, target)
+                # 为回归任务添加权重
+                loss = loss * regression_weight
                 reconstruction_loss = reconstruction_loss + loss
             else:  # 分类特征
                 loss = F.cross_entropy(output, y[:, i].long())
@@ -253,10 +309,10 @@ def compute_loss(model, x, y, v, num_classes_dict, alpha=1.0, beta=1.0, device='
     # 计算稀疏性损失（使用group lasso，按每个节点的出度分组）
     sparsity_loss = torch.tensor(0.0, device=x.device, requires_grad=True)
     if task_type == 'reconstruction':
-        # 对每个节点的出边（列）做group lasso
-        # 每列代表一个节点的出度，作为一个组
+            # 对每个节点的出边（列）做group lasso
+            # 每列代表一个节点的出度，作为一个组
         col_groups = torch.sum(torch.abs(mask[0]), dim=0)  # 每列的L1范数 [num_features]
-        # Group lasso: 对每列的L2范数求和
+            # Group lasso: 对每列的L2范数求和
         sparsity_loss = torch.sum(torch.sqrt(col_groups + 1e-8))  # 添加小常数避免数值问题
     
     # 计算DAG约束损失（使用NOTEARS方法）
@@ -275,6 +331,8 @@ def compute_loss(model, x, y, v, num_classes_dict, alpha=1.0, beta=1.0, device='
             target_type = v[prediction_idx]
             if target_type == 0:  # 数值型特征 - 回归
                 prediction_loss = F.mse_loss(prediction.squeeze(-1), prediction_target.squeeze(-1))
+                # 为回归预测任务添加权重
+                prediction_loss = prediction_loss * regression_weight
             else:  # 分类特征 - 分类
                 # 对于二分类，根据输出维度选择损失函数
                 if prediction.size(-1) == 1:
@@ -290,6 +348,51 @@ def compute_loss(model, x, y, v, num_classes_dict, alpha=1.0, beta=1.0, device='
             else:
                 prediction_loss = F.cross_entropy(prediction, prediction_target.squeeze(-1).long())
     
+    # 为CausalPredictor的feature_weights参数手动计算L2正则化
+    feature_weights_l2_loss = torch.tensor(0.0, device=x.device, requires_grad=True)
+    if task_type == 'prediction' and hasattr(model, 'predictor') and hasattr(model.predictor, 'feature_weights'):
+        lambda_l2 = 1e-4  # 基础正则化强度
+        
+        if mask is not None and prediction_idx is not None:
+            # 计算到target的距离
+            distances = get_nodes_at_distance(mask[0], prediction_idx, max_distance=3, threshold=0.4)
+            
+            # 创建距离权重向量 [num_features]
+            num_features = model.predictor.feature_weights.shape[0]
+            distance_weights = torch.ones(num_features, device=x.device)
+            
+            # 记录已分配距离的节点
+            assigned_nodes = set()
+            
+            # 根据距离设置权重：距离越近，正则化强度越小
+            for dist, nodes in distances.items():
+                if dist == 0:  # target本身，距离为0，正则化最弱
+                    for node in nodes:
+                        if node < num_features:
+                            distance_weights[node] = 0.0  # 距离为0，正则化权重为0
+                            assigned_nodes.add(node)
+                else:  # 其他距离
+                    for node in nodes:
+                        if node < num_features:
+                            distance_weights[node] = 1.0 * dist
+                            assigned_nodes.add(node)
+            
+            # 没有计算距离的点的距离视为n+1（这里n=3）
+            max_distance = 3
+            for node in range(num_features):
+                if node not in assigned_nodes:
+                    distance_weights[node] = 1.0 * (max_distance + 1)  # 距离为4
+            
+            # 手动计算带距离权重的L2正则化
+            weighted_l2_loss = lambda_l2 * torch.sum((model.predictor.feature_weights ** 2) * distance_weights)
+            feature_weights_l2_loss = weighted_l2_loss
+        else:
+            # 如果没有mask或prediction_idx，使用原始L2正则化
+            feature_weights_l2_loss = lambda_l2 * torch.sum(model.predictor.feature_weights ** 2)
+        
+        # 将L2正则化加到prediction_loss中
+        prediction_loss = prediction_loss + feature_weights_l2_loss
+    
     # 计算总损失
     total_loss = regularization_loss + prediction_loss
     
@@ -303,6 +406,35 @@ def compute_loss(model, x, y, v, num_classes_dict, alpha=1.0, beta=1.0, device='
     }
     
     return total_loss, regularization_loss, prediction_loss, loss_components
+
+def should_update_batch(batch_idx, update_strategy):
+    """
+    判断当前batch是否应该更新
+    
+    Args:
+        batch_idx: 当前batch索引
+        update_strategy: (num, interval, offset) 更新策略
+        - num: 更新的batch数量
+        - interval: 间隔大小
+        - offset: 偏移量，0表示从开始更新，1表示从结束更新
+        
+    Returns:
+        bool: 是否应该更新
+    """
+    num, interval, offset = update_strategy
+    
+    if interval <= 0:
+        return True  # 总是更新
+    
+    # 计算当前batch在间隔中的位置（从0开始）
+    position_in_interval = (batch_idx % interval)
+    
+    if offset == 0:
+        # 更新前num个batch
+        return position_in_interval < num
+    else:
+        # 更新后num个batch（从interval-num开始）
+        return position_in_interval >= (interval - num)
 
 def generate_random_mask_positions(batch_size, num_features, num_masked=2, device='cuda'):
     """
@@ -339,6 +471,10 @@ def train_msk_model(
     # 损失权重参数
     alpha: float = 1.0,      # 重建损失权重
     beta: float = 1.0,       # 稀疏性和DAG损失权重
+    regression_weight: float = 1.0,  # 回归任务损失权重
+    # 更新策略参数
+    recon_update_strategy: tuple = (4, 5, 0),  # (num, interval, offset) reconstruction链路更新策略
+    pred_update_strategy: tuple = (4, 5, 0),   # (num, interval, offset) prediction链路更新策略
     # 预测相关参数
     prediction_idx=None,     # 预测目标特征索引
     # 优化器参数
@@ -348,7 +484,7 @@ def train_msk_model(
     device: str = 'cuda' if torch.cuda.is_available() else 'cpu',
     save_dir: Optional[str] = None,
     log_interval: int = 10
-) -> Tuple[nn.Module, Dict[str, List[float]]]:
+) -> nn.Module:
     """
     训练模型的主函数，支持重建和预测任务（MSK版本）
     """
@@ -372,29 +508,37 @@ def train_msk_model(
         # 分离不同类型的参数
         mask_params = [p for n, p in model.named_parameters() if 'mask_logits' in n]
         attention_params = [p for n, p in model.named_parameters() if any(x in n for x in ['q_proj', 'k_proj', 'v_proj'])]
-        predictor_params = [p for n, p in model.named_parameters() if 'predictor' in n]
+        feature_weights_params = [p for n, p in model.named_parameters() if 'feature_weights' in n]
+        predictor_params = [p for n, p in model.named_parameters() 
+                          if 'predictor' in n and 'feature_weights' not in n]
         other_params = [p for n, p in model.named_parameters() 
-                       if 'mask_logits' not in n and not any(x in n for x in ['q_proj', 'k_proj', 'v_proj']) and 'predictor' not in n]
+                       if 'mask_logits' not in n and not any(x in n for x in ['q_proj', 'k_proj', 'v_proj']) 
+                       and 'predictor' not in n]
         
         optimizer = optim.Adam([
             {'params': other_params, 'weight_decay': weight_decay},
             {'params': mask_params, 'weight_decay': 0.0},
             {'params': attention_params, 'weight_decay': 0.0},
-            {'params': predictor_params, 'weight_decay': weight_decay}
+            {'params': predictor_params, 'weight_decay': weight_decay},
+            {'params': feature_weights_params, 'weight_decay': 0.0}  # feature_weights不使用weight_decay
         ], lr=learning_rate)
     elif optimizer_name.lower() == 'sgd':
         # 分离不同类型的参数
         mask_params = [p for n, p in model.named_parameters() if 'mask_logits' in n]
         attention_params = [p for n, p in model.named_parameters() if any(x in n for x in ['q_proj', 'k_proj', 'v_proj'])]
-        predictor_params = [p for n, p in model.named_parameters() if 'predictor' in n]
+        feature_weights_params = [p for n, p in model.named_parameters() if 'feature_weights' in n]
+        predictor_params = [p for n, p in model.named_parameters() 
+                          if 'predictor' in n and 'feature_weights' not in n]
         other_params = [p for n, p in model.named_parameters() 
-                       if 'mask_logits' not in n and not any(x in n for x in ['q_proj', 'k_proj', 'v_proj']) and 'predictor' not in n]
+                       if 'mask_logits' not in n and not any(x in n for x in ['q_proj', 'k_proj', 'v_proj']) 
+                       and 'predictor' not in n]
         
         optimizer = optim.SGD([
             {'params': other_params, 'weight_decay': weight_decay},
             {'params': mask_params, 'weight_decay': 0.0},
             {'params': attention_params, 'weight_decay': 0.0},
-            {'params': predictor_params, 'weight_decay': weight_decay}
+            {'params': predictor_params, 'weight_decay': weight_decay},
+            {'params': feature_weights_params, 'weight_decay': 0.0}  # feature_weights不使用weight_decay
         ], lr=learning_rate, momentum=0.9)
     else:
         raise ValueError(f"不支持的优化器: {optimizer_name}")
@@ -410,25 +554,7 @@ def train_msk_model(
     # 早停
     early_stopping = EarlyStopping(patience=patience, mask_generator=model.mask_generator, use_prediction_loss=True)
     
-    # 训练历史记录
-    history = {
-        'train_loss': [],
-        'val_loss': [],
-        'learning_rates': [],
-        'reconstruction_loss': [],
-        'sparsity_loss': [],
-        'dag_loss': [],
-        'regularization_loss': [],
-        'prediction_loss': [],
-        'train_accuracy': [],
-        'val_accuracy': [],
-        'val_auc': [],  # 添加验证集AUC记录
-        'train_mse': [],  # 添加训练集MSE
-        'val_mse': [],    # 添加验证集MSE
-        'mask_params': [],  # 记录mask生成器的参数
-        'batch_masks': [],  # 添加mask记录
-        'batch_losses': []  # 添加batch损失记录
-    }
+
     
     # 训练循环
     for epoch in range(num_epochs):
@@ -438,12 +564,14 @@ def train_msk_model(
         
         # 训练阶段
         model.train()
-        train_loss = 0
-        epoch_recon_loss = 0
-        epoch_sparse_loss = 0
-        epoch_dag_loss = 0
-        epoch_reg_loss = 0
-        epoch_pred_loss = 0
+        
+        # 用于存储上一次更新时的loss
+        last_total_loss = 0
+        last_reg_loss = 0
+        last_pred_loss = 0
+        
+        # 记录训练开始时间
+        epoch_start_time = time.time()
         
         for batch_idx, (data, target) in enumerate(train_loader):
             data, target = data.to(device), target.to(device)
@@ -457,68 +585,86 @@ def train_msk_model(
             # 1. 先进行重建任务
             mask_positions = generate_random_mask_positions(data.size(0), data.size(1), num_masked=1, device=device)
             
-            optimizer.zero_grad()
-            outputs, prediction, mask = model(data, mask_positions=mask_positions, task_type='reconstruction')
-            total_loss, reg_loss, pred_loss, loss_components = compute_loss(
-                model, data, target, v, num_classes_dict, 
-                alpha, beta, device,
-                batch_prediction_target, prediction_idx,
-                mask_positions=mask_positions, task_type='reconstruction'
-            )
-            # 使用总损失进行反向传播
-            total_loss.backward()
-            optimizer.step()
+            # 检查是否应该更新reconstruction链路
+            should_update_recon = should_update_batch(batch_idx, recon_update_strategy)
             
-            # 记录重建任务的损失
-            train_loss += total_loss.item()
-            epoch_recon_loss += loss_components['reconstruction_loss']
-            epoch_sparse_loss += loss_components['sparsity_loss']
-            epoch_dag_loss += loss_components['dag_loss']
-            epoch_reg_loss += loss_components['regularization_loss']
-            epoch_pred_loss += loss_components['prediction_loss']
+            if should_update_recon:
+                optimizer.zero_grad()
+                
+                # 在reconstruction链路冻结feature_weights参数
+                if hasattr(model, 'predictor') and hasattr(model.predictor, 'feature_weights'):
+                    model.predictor.feature_weights.requires_grad_(False)
+                
+                outputs, prediction, mask = model(data, mask_positions=mask_positions, task_type='reconstruction')
+                total_loss, reg_loss, pred_loss, loss_components = compute_loss(
+                    model, data, target, v, num_classes_dict, 
+                        alpha, beta, regression_weight, device,
+                        batch_prediction_target, prediction_idx,
+                    mask_positions=mask_positions, task_type='reconstruction', mask=mask
+                )
+                # 使用总损失进行反向传播
+                total_loss.backward()
+                optimizer.step()
+                
+                # 恢复feature_weights参数的梯度计算
+                if hasattr(model, 'predictor') and hasattr(model.predictor, 'feature_weights'):
+                    model.predictor.feature_weights.requires_grad_(True)
+            
+                # 记录上一次更新时的loss
+                last_total_loss = total_loss.item()
+                last_reg_loss = reg_loss.item()
+                last_pred_loss = pred_loss.item()
             
             # 2. 再进行预测任务（如果有预测目标）
             if prediction_idx is not None:
-                optimizer.zero_grad()
-                outputs_pred, prediction_pred, mask_pred = model(data, target_idx=prediction_idx, task_type='prediction')
-                total_loss_pred, reg_loss_pred, pred_loss_pred, loss_components_pred = compute_loss(
-                    model, data, target, v, num_classes_dict, 
-                    alpha, beta, device,
-                    batch_prediction_target, prediction_idx,
-                    task_type='prediction'
-                )
-                # 只使用预测损失进行反向传播
-                pred_loss_pred.backward()
-                optimizer.step()
+                # 检查是否应该更新prediction链路
+                should_update_pred = should_update_batch(batch_idx, pred_update_strategy)
+                
+                if should_update_pred:
+                    optimizer.zero_grad()
+                    
+                    # 在预测链路冻结mask相关参数
+                    mask_params_frozen = []
+                    for name, param in model.named_parameters():
+                        if 'mask_logits' in name or 'mask_generator' in name:
+                            if param.requires_grad:
+                                param.requires_grad_(False)
+                                mask_params_frozen.append(name)
+                    
+                    outputs_pred, prediction_pred, mask_pred = model(data, target_idx=prediction_idx, task_type='prediction')
+                    total_loss_pred, reg_loss_pred, pred_loss_pred, loss_components_pred = compute_loss(
+                        model, data, target, v, num_classes_dict, 
+                            alpha, beta, regression_weight, device,
+                            batch_prediction_target, prediction_idx,
+                        task_type='prediction', mask=mask_pred
+                    )
+                    # 只使用预测损失进行反向传播
+                    pred_loss_pred.backward()
+                    optimizer.step()
+                    
+                    # 恢复mask参数的梯度计算
+                    for name in mask_params_frozen:
+                        for param_name, param in model.named_parameters():
+                            if param_name == name:
+                                param.requires_grad_(True)
+                                break
             
             # 记录每个batch的数据
-            history['batch_masks'].append(mask.detach().cpu().numpy())
-            history['batch_losses'].append(total_loss.item())
-            
             if batch_idx % log_interval == 0:
                 logger.info(f'Train Epoch: {epoch} [{batch_idx * len(data)}/{len(train_loader.dataset)} '
                           f'({100. * batch_idx / len(train_loader):.0f}%)]\t'
-                          f'Total Loss: {total_loss.item():.6f}\t'
-                          f'Reg Loss: {reg_loss.item():.6f}\t'
-                          f'Pred Loss: {pred_loss.item():.6f}')
-            
-            # 每100个batch保存一次中间数据
-            if batch_idx % 1000 == 0 and save_dir:
-                np.savez(
-                    log_dir / f'batch_logs_epoch_{epoch}_batch_{batch_idx}.npz',
-                    mask=mask.detach().cpu().numpy(),
-                    total_loss=total_loss.item(),
-                    reg_loss=reg_loss.item(),
-                    pred_loss=pred_loss.item()
-                )
+                          f'Total Loss: {last_total_loss:.6f}\t'
+                          f'Reg Loss: {last_reg_loss:.6f}\t'
+                          f'Pred Loss: {last_pred_loss:.6f}')
         
-        # 计算平均损失
-        train_loss /= len(train_loader)
-        epoch_recon_loss /= len(train_loader)
-        epoch_sparse_loss /= len(train_loader)
-        epoch_dag_loss /= len(train_loader)
-        epoch_reg_loss /= len(train_loader)
-        epoch_pred_loss /= len(train_loader)
+        # 计算并记录训练时间
+        epoch_end_time = time.time()
+        epoch_duration = epoch_end_time - epoch_start_time
+        logger.info(f'Epoch {epoch} time consumption: {epoch_duration:.2f}s')
+            
+
+        
+
         
         # 验证阶段
         model.eval()
@@ -548,9 +694,9 @@ def train_msk_model(
                 outputs, prediction, mask = model(data, target_idx=prediction_idx, task_type='prediction')
                 total_loss, reg_loss, pred_loss, loss_components = compute_loss(
                     model, data, target, v, num_classes_dict, 
-                    alpha, beta, device,
+                    alpha, beta, regression_weight, device,
                     batch_prediction_target, prediction_idx,
-                    task_type='prediction'
+                    task_type='prediction', mask=mask
                 )
                 val_loss += total_loss.item()
                 val_recon_loss += loss_components['reconstruction_loss']
@@ -696,21 +842,7 @@ def train_msk_model(
         else:
             scheduler.step()
         
-        # 记录历史
-        history['train_loss'].append(train_loss)
-        history['val_loss'].append(val_loss)
-        history['learning_rates'].append(optimizer.param_groups[0]['lr'])
-        history['reconstruction_loss'].append(epoch_recon_loss)
-        history['sparsity_loss'].append(epoch_sparse_loss)
-        history['dag_loss'].append(epoch_dag_loss)
-        history['regularization_loss'].append(epoch_reg_loss)
-        history['prediction_loss'].append(epoch_pred_loss)
-        history['train_accuracy'].append(train_accuracy)
-        history['val_accuracy'].append(val_accuracy)
-        history['val_auc'].append(val_auc)
-        history['train_mse'].append(train_mse)  # 添加训练集MSE
-        history['val_mse'].append(val_mse)      # 添加验证集MSE
-        history['mask_params'].append(current_params)
+
         
         # 测试集评估（如果提供了测试集）
         test_results = None
@@ -726,31 +858,25 @@ def train_msk_model(
                 # 回归任务输出
                 test_info = f'Test MSE: {test_results["mse"]:.6f}' if test_results else ''
                 logger.info(f'Epoch: {epoch}\t'
-                            f'Train Loss: {train_loss:.6f}\t'
-                            f'Val Loss: {val_loss:.6f}\t'
-                            f'Train MSE: {train_mse:.6f}\t'
-                            f'Val MSE: {val_mse:.6f}\t'
-                            f'Pred Loss: {epoch_pred_loss:.6f}\t'
-                            f'{test_info}')
+                           f'Val Loss: {val_loss:.6f}\t'
+                           f'Train MSE: {train_mse:.6f}\t'
+                           f'Val MSE: {val_mse:.6f}\t'
+                           f'{test_info}')
             else:
                 # 分类任务输出
                 test_info = f'Test Acc: {test_results["acc"]:.4f} Test AUC: {test_results["auc"]:.4f}' if test_results else ''
-                logger.info(f'Epoch: {epoch}\t'
-                            f'Train Loss: {train_loss:.6f}\t'
-                            f'Val Loss: {val_loss:.6f}\t'
-                            f'Train Acc: {train_accuracy:.4f}\t'
-                            f'Val Acc: {val_accuracy:.4f}\t'
-                            f'Val AUC: {val_auc:.4f}\t'
-                            f'Pred Loss: {epoch_pred_loss:.6f}\t'
-                            f'{test_info}')
+            logger.info(f'Epoch: {epoch}\t'
+                       f'Val Loss: {val_loss:.6f}\t'
+                       f'Train Acc: {train_accuracy:.4f}\t'
+                       f'Val Acc: {val_accuracy:.4f}\t'
+                       f'Val AUC: {val_auc:.4f}\t'
+                           f'{test_info}')
         else:
             logger.info(f'Epoch: {epoch}\t'
-                       f'Train Loss: {train_loss:.6f}\t'
                        f'Val Loss: {val_loss:.6f}\t'
-                       f'Recon: {epoch_recon_loss:.6f}\t'
-                       f'Sparse: {epoch_sparse_loss:.6f}\t'
-                       f'DAG: {epoch_dag_loss:.6f}\t'
-                       f'Reg: {epoch_reg_loss:.6f}')
+                       f'Last Total Loss: {last_total_loss:.6f}\t'
+                       f'Last Reg Loss: {last_reg_loss:.6f}\t'
+                       f'Last Pred Loss: {last_pred_loss:.6f}')
         
         # 保存最佳模型
         if save_dir:
@@ -778,7 +904,7 @@ def train_msk_model(
         checkpoint = torch.load(save_dir / 'best_model.pth')
         model.load_state_dict(checkpoint['model_state_dict'])
     
-    return model, history 
+    return model 
 
 def evaluate_test_set(model, test_loader, target_idx, device, v=None):
     """

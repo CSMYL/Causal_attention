@@ -128,7 +128,8 @@ def evaluate_prediction_accuracy(model, data_loader, target_idx, device, v=None)
 
 def test_causal_attention_msk_model(prefix="", dataset="creditcard", num_heads=4, num_layers=1, gpu_id=-1,
                                    learning_rate=1e-4, weight_decay=1e-5, num_epochs=100, patience=10,
-                                   alpha=1.0, beta=1.0,
+                                   alpha=1.0, beta=1.0, regression_weight=1.0,
+                                   recon_update_strategy=(4, 5, 0), pred_update_strategy=(4, 5, 0),
                                    optimizer_name='adam', scheduler_name='reduce_on_plateau',
                                    d_model=64, dropout=0.1, batch_size=128):
     """
@@ -256,7 +257,7 @@ def test_causal_attention_msk_model(prefix="", dataset="creditcard", num_heads=4
     
     # 训练模型
     logger.info("\n开始训练模型...")
-    trained_model, history = train_msk_model(
+    trained_model = train_msk_model(
         model=model,
         train_loader=train_loader,
         val_loader=val_loader,
@@ -273,6 +274,10 @@ def test_causal_attention_msk_model(prefix="", dataset="creditcard", num_heads=4
         # 损失权重参数
         alpha=alpha,
         beta=beta,
+        regression_weight=regression_weight,
+        # 更新策略参数
+        recon_update_strategy=recon_update_strategy,
+        pred_update_strategy=pred_update_strategy,
         # 优化器参数
         optimizer_name=optimizer_name,
         scheduler_name=scheduler_name,
@@ -336,65 +341,8 @@ def test_causal_attention_msk_model(prefix="", dataset="creditcard", num_heads=4
         logger.info(f"  AUC: {test_metrics['auc']:.4f}")
     
     # 构建文件名（添加前缀）
-    curves_filename = f"{prefix}_causal_attention_msk_training_curves.png" if prefix else "causal_attention_msk_training_curves.png"
     mask_filename = f"{prefix}_causal_attention_msk_mask.png" if prefix else "causal_attention_msk_mask.png"
     results_filename = f"{prefix}_causal_attention_msk_results.txt" if prefix else "causal_attention_msk_results.txt"
-    
-    # 绘制训练曲线
-    plt.figure(figsize=(15, 10))
-    
-    # 损失曲线
-    plt.subplot(2, 3, 1)
-    plt.plot(history['train_loss'], label='训练总损失')
-    plt.plot(history['val_loss'], label='验证总损失')
-    plt.xlabel('Epoch')
-    plt.ylabel('Loss')
-    plt.title('总损失曲线')
-    plt.legend()
-    
-    # 正则化损失曲线
-    plt.subplot(2, 3, 2)
-    plt.plot(history['regularization_loss'], label='训练正则化损失')
-    plt.xlabel('Epoch')
-    plt.ylabel('Loss')
-    plt.title('正则化损失曲线')
-    plt.legend()
-    
-    # 预测损失曲线
-    plt.subplot(2, 3, 3)
-    plt.plot(history['prediction_loss'], label='训练预测损失')
-    plt.xlabel('Epoch')
-    plt.ylabel('Loss')
-    plt.title('预测损失曲线')
-    plt.legend()
-    
-    # 重建损失曲线
-    plt.subplot(2, 3, 4)
-    plt.plot(history['reconstruction_loss'], label='训练重建损失')
-    plt.xlabel('Epoch')
-    plt.ylabel('Loss')
-    plt.title('重建损失曲线')
-    plt.legend()
-    
-    # 稀疏性损失曲线
-    plt.subplot(2, 3, 5)
-    plt.plot(history['sparsity_loss'], label='训练稀疏性损失')
-    plt.xlabel('Epoch')
-    plt.ylabel('Loss')
-    plt.title('稀疏性损失曲线')
-    plt.legend()
-    
-    # DAG损失曲线
-    plt.subplot(2, 3, 6)
-    plt.plot(history['dag_loss'], label='训练DAG损失')
-    plt.xlabel('Epoch')
-    plt.ylabel('Loss')
-    plt.title('DAG损失曲线')
-    plt.legend()
-    
-    plt.tight_layout()
-    plt.savefig(curves_filename)
-    plt.close()
     
     # 获取最终的因果mask
     causal_mask = trained_model.get_causal_mask()
@@ -497,7 +445,7 @@ if __name__ == "__main__":
                        help='Dropout率（默认：0.1）')
     
     # 训练参数
-    parser.add_argument('--learning_rate', type=float, default=1e-4,
+    parser.add_argument('--learning_rate', type=float, default=1e-3,
                        help='学习率（默认：1e-3）')
     parser.add_argument('--weight_decay', type=float, default=1e-5, 
                        help='权重衰减（默认：1e-5）')
@@ -505,7 +453,7 @@ if __name__ == "__main__":
                        help='训练轮数（默认：100）')
     parser.add_argument('--patience', type=int, default=10, 
                        help='早停耐心值（默认：10）')
-    parser.add_argument('--batch_size', type=int, default=128,
+    parser.add_argument('--batch_size', type=int, default=64,
                        help='批次大小（默认：32）')
     
     # 优化器参数
@@ -517,10 +465,18 @@ if __name__ == "__main__":
                        help='学习率调度器：reduce_on_plateau, cosine（默认：reduce_on_plateau）')
     
     # 损失权重参数
-    parser.add_argument('--alpha', type=float, default=1.0, 
+    parser.add_argument('--alpha', type=float, default=0.01,
                        help='重建损失权重（默认：1.0）')
-    parser.add_argument('--beta', type=float, default=1.0, 
+    parser.add_argument('--beta', type=float, default=0.0001,
                        help='稀疏性和DAG损失权重（默认：1.0）')
+    parser.add_argument('--regression_weight', type=float, default=5.0,
+                       help='回归任务损失权重，用于平衡回归和分类任务的量纲差距（默认：1.0）')
+    
+    # 更新策略参数
+    parser.add_argument('--recon_update_strategy', nargs=3, type=int, default=[2, 5, 1],
+                       help='reconstruction链路更新策略 (num interval offset)（默认：[4, 5, 0]）')
+    parser.add_argument('--pred_update_strategy', nargs=3, type=int, default=[3, 5, 0],
+                       help='prediction链路更新策略 (num interval offset)（默认：[4, 5, 0]）')
     
     # 解析命令行参数
     args = parser.parse_args()
@@ -552,6 +508,11 @@ if __name__ == "__main__":
     print("损失权重参数:")
     print(f"  重建损失权重 (alpha): {args.alpha}")
     print(f"  稀疏性和DAG损失权重 (beta): {args.beta}")
+    print(f"  回归任务损失权重: {args.regression_weight}")
+    print("-" * 30)
+    print("更新策略参数:")
+    print(f"  Reconstruction链路更新策略: {args.recon_update_strategy}")
+    print(f"  Prediction链路更新策略: {args.pred_update_strategy}")
     print("=" * 60)
     
     # 运行测试
@@ -567,6 +528,9 @@ if __name__ == "__main__":
         patience=args.patience,
         alpha=args.alpha,
         beta=args.beta,
+        regression_weight=args.regression_weight,
+        recon_update_strategy=tuple(args.recon_update_strategy),
+        pred_update_strategy=tuple(args.pred_update_strategy),
         optimizer_name=args.optimizer,
         scheduler_name=args.scheduler,
         d_model=args.d_model,

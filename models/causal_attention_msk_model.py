@@ -84,8 +84,8 @@ class MaskedTransformerBlock(nn.Module):
 
         return x
 
-class CausalPredictor(nn.Module):
-    """因果预测模块，使用label embedding和因果加权的其他特征"""
+class CausalPredictorOld(nn.Module):
+    """因果预测模块（旧版本），使用label embedding和因果加权的其他特征"""
     def __init__(self, d_model, num_features, target_type=1, num_classes=2, dropout=0.1):
         super().__init__()
         self.d_model = d_model
@@ -137,6 +137,61 @@ class CausalPredictor(nn.Module):
         
         # 4. 预测
         prediction = self.predictor(combined_features)  # [B, num_classes] 或 [B, 1]
+        
+        return prediction
+
+class CausalPredictor(nn.Module):
+    """因果预测模块（新版本），使用F个可训练参数对F行embedding进行加权求和"""
+    def __init__(self, d_model, num_features, target_type=1, num_classes=2, dropout=0.1):
+        super().__init__()
+        self.d_model = d_model
+        self.num_features = num_features
+        self.target_type = target_type  # 0: 回归, 1: 分类
+        self.num_classes = num_classes  # 分类时的类别数
+        
+        # 创建F个可训练参数作为权重
+        self.feature_weights = nn.Parameter(torch.randn(num_features))
+        
+        # 预测网络 - 使用加权聚合的embedding
+        self.predictor = nn.Sequential(
+            nn.Linear(d_model, d_model // 2),  # 加权聚合的embedding
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_model // 2, d_model // 4),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_model // 4, num_classes if target_type == 1 else 1)  # 分类输出类别数，回归输出1
+        )
+        
+        # LayerNorm用于加权聚合特征
+        self.weighted_layernorm = nn.LayerNorm(d_model)
+        
+    def forward(self, encoded_features, mask, target_idx):
+        """
+        Args:
+            encoded_features: [B, F, D] 编码后的特征
+            mask: [B, F, F] 因果结构掩码（在新版本中不使用）
+            target_idx: int 目标特征的索引（在新版本中不使用）
+        Returns:
+            prediction: [B, num_classes] 或 [B, 1] 预测结果
+        """
+        batch_size = encoded_features.size(0)
+        
+        # 1. 使用可训练参数对F行embedding进行加权求和
+        # 应用softmax确保权重和为1
+        feature_weights = torch.softmax(self.feature_weights, dim=0)  # [F]
+        
+        # 对每行embedding进行加权
+        weighted_features = encoded_features * feature_weights.unsqueeze(0).unsqueeze(-1)  # [B, F, D]
+        
+        # 对所有特征进行加权求和
+        aggregated_features = weighted_features.sum(dim=1)  # [B, D]
+        
+        # 对加权聚合特征进行LayerNorm
+        aggregated_features = self.weighted_layernorm(aggregated_features)  # [B, D]
+        
+        # 2. 通过FNN进行预测
+        prediction = self.predictor(aggregated_features)  # [B, num_classes] 或 [B, 1]
         
         return prediction
 

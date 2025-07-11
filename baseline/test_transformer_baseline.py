@@ -338,7 +338,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='Transformer baseline测试')
     parser.add_argument('--prefix', type=str, default='', 
                        help='结果文件的前缀，用于区分不同的实验（默认：无前缀）')
-    parser.add_argument('--dataset', type=str, default='diamonds',
+    parser.add_argument('--dataset', type=str, default='cardio',
                        choices=['creditcard', 'synthetic', 'adult', 'cardio', 'diamonds'],
                        help='选择数据集：creditcard, synthetic, adult, cardio, diamonds（默认：diamonds）')
     parser.add_argument('--num_heads', type=int, default=4, 

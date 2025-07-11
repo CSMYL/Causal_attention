@@ -6,6 +6,7 @@ import numpy as np
 from sklearn.metrics import accuracy_score, roc_auc_score
 from tab_transformer_pytorch import TabTransformer
 import logging
+import time
 import sys
 import os
 
@@ -243,6 +244,9 @@ def test_tabtransformer_baseline(dataset="creditcard", d_token=64, n_heads=8, n_
 
     best_val_metric = 0
     for epoch in range(1, epochs + 1):
+        # 记录训练开始时间
+        epoch_start_time = time.time()
+        
         model.train()
         for x_categ, x_cont, y in train_loader:
             x_categ, x_cont, y = x_categ.to(device), x_cont.to(device), y.to(device)
@@ -269,6 +273,11 @@ def test_tabtransformer_baseline(dataset="creditcard", d_token=64, n_heads=8, n_
             optimizer.step()
         
         val_metric1, val_metric2 = evaluate(val_loader)
+        
+        # 计算并记录训练时间
+        epoch_end_time = time.time()
+        epoch_duration = epoch_end_time - epoch_start_time
+        print(f'Epoch {epoch} time consumption: {epoch_duration:.2f}s')
         
         if is_regression:
             print(f"Epoch {epoch}: val_mse={val_metric1:.4f}, val_r2={val_metric2:.4f}")

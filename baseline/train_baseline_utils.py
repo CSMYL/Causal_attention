@@ -4,6 +4,7 @@ import torch.optim as optim
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 import logging
+import time
 import numpy as np
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional
@@ -189,6 +190,9 @@ def train_baseline_model(
     
     # 训练循环
     for epoch in range(num_epochs):
+        # 记录训练开始时间
+        epoch_start_time = time.time()
+        
         # 训练阶段
         model.train()
         train_loss = 0
@@ -236,6 +240,11 @@ def train_baseline_model(
                 logger.info(f'Train Epoch: {epoch} [{batch_idx * len(data)}/{len(train_loader.dataset)} '
                           f'({100. * batch_idx / len(train_loader):.0f}%)]\t'
                           f'Loss: {loss.item():.6f}')
+        
+        # 计算并记录训练时间
+        epoch_end_time = time.time()
+        epoch_duration = epoch_end_time - epoch_start_time
+        logger.info(f'Epoch {epoch} time consumption: {epoch_duration:.2f}s')
         
         # 计算平均训练损失
         train_loss /= len(train_loader)
@@ -320,6 +329,8 @@ def train_baseline_model(
                        f'Train Acc: {train_metrics["accuracy"]:.4f}\t'
                        f'Val Acc: {val_metrics["accuracy"]:.4f}\t'
                        f'Val AUC: {val_metrics["auc"]:.4f}')
+        
+
         
         # 早停检查
         early_stopping(val_loss)
