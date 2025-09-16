@@ -39,18 +39,15 @@ def evaluate_prediction_accuracy(model, data_loader, target_idx, device, v=None)
     all_targets = []
     all_predictions = []
     all_pred_probs = []
-    
+    infer_start = time.time()
     with torch.no_grad():
         for data, target in data_loader:
             data, target = data.to(device), target.to(device)
-            
             # 获取预测结果
             prediction = model(data, target_idx=target_idx)
             pred = prediction.squeeze(-1)
-            
             # 获取目标特征的真实值（现在target就是目标值）
             target_values = target.squeeze(-1)  # [B]
-            
             # 根据目标特征类型处理预测结果
             if v is not None and target_idx < len(v):
                 target_type = v[target_idx]
@@ -72,7 +69,6 @@ def evaluate_prediction_accuracy(model, data_loader, target_idx, device, v=None)
                 else:
                     pred_probs = torch.sigmoid(pred)
                     pred_labels = (pred_probs > 0.5).long().view(-1)
-            
             # 存储结果
             if v is not None and target_idx < len(v) and v[target_idx] == 0:
                 all_pred_probs.extend(pred_values.detach().cpu().numpy())
@@ -80,9 +76,11 @@ def evaluate_prediction_accuracy(model, data_loader, target_idx, device, v=None)
             else:
                 all_pred_probs.extend(pred_probs.detach().cpu().numpy())
                 all_predictions.extend(pred_labels.detach().cpu().numpy())
-            
             all_targets.extend(target_values.cpu().numpy())
-    
+    infer_end = time.time()
+    infer_time = infer_end - infer_start
+    num_samples = len(data_loader.dataset)
+    logging.info(f"推理总耗时: {infer_time:.2f} 秒，平均每样本: {infer_time/num_samples:.4f} 秒")
     all_targets = np.array(all_targets)
     all_predictions = np.array(all_predictions)
     all_pred_probs = np.array(all_pred_probs)

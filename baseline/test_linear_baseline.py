@@ -17,7 +17,11 @@ from baseline.baseline_datasets import (
     load_synthetic_baseline_dataset,
     load_adult_baseline_dataset,
     load_cardio_baseline_dataset,
-    load_diamonds_baseline_dataset
+    load_diamonds_baseline_dataset,
+    load_diamonds_mixed_baseline_dataset,
+    load_housing_baseline_dataset,
+    load_elevator_baseline_dataset,
+    load_housesale_baseline_dataset
 )
 
 def calculate_causal_effects(data, target_col, feature_cols):
@@ -155,7 +159,7 @@ def custom_l1_loss(weights, lambda_l1=0.01):
     return lambda_l1 * l1_norm
 
 def test_linear_baseline(dataset="creditcard", gpu_id=-1, 
-                        batch_size=512, val_batch_size=1024, epochs=20, lr=1e-3, 
+                        batch_size=64, val_batch_size=64, epochs=20, lr=1e-3,
                         num_workers=4, lambda_l1=0.01):
     torch.manual_seed(42)
     np.random.seed(42)
@@ -181,6 +185,18 @@ def test_linear_baseline(dataset="creditcard", gpu_id=-1,
     elif dataset.lower() == "diamonds":
         dataset_obj, v, num_classes_dict, target_idx = load_diamonds_baseline_dataset()
         dataset_name = "Diamonds"
+    elif dataset.lower() == "diamonds_mixed":
+        dataset_obj, v, num_classes_dict, target_idx = load_diamonds_mixed_baseline_dataset()
+        dataset_name = "DiamondsMixed"
+    elif dataset.lower() == "housing":
+        dataset_obj, v, num_classes_dict, target_idx = load_housing_baseline_dataset()
+        dataset_name = "Housing"
+    elif dataset.lower() == "elevator":
+        dataset_obj, v, num_classes_dict, target_idx = load_elevator_baseline_dataset()
+        dataset_name = "Elevator"
+    elif dataset.lower() == "housesale":
+        dataset_obj, v, num_classes_dict, target_idx = load_housesale_baseline_dataset()
+        dataset_name = "Housesale"
     else:
         raise ValueError(f"不支持的数据集: {dataset}")
 
@@ -276,12 +292,17 @@ def test_linear_baseline(dataset="creditcard", gpu_id=-1,
     def evaluate(loader):
         model.eval()
         all_labels, all_predictions = [], []
+        infer_start = time.time()
         with torch.no_grad():
             for x, y in loader:
                 x, y = x.to(device), y.to(device)
-                predictions = model(x)
+                preds = model(x)
                 all_labels.append(y.cpu().numpy())
-                all_predictions.append(predictions.cpu().numpy())
+                all_predictions.append(preds.cpu().numpy())
+        infer_end = time.time()
+        infer_time = infer_end - infer_start
+        num_samples = len(loader.dataset)
+        logger.info(f"推理总耗时: {infer_time:.2f} 秒，平均每样本: {infer_time/num_samples:.4f} 秒")
         all_labels = np.concatenate(all_labels)
         all_predictions = np.concatenate(all_predictions)
         
@@ -300,10 +321,8 @@ def test_linear_baseline(dataset="creditcard", gpu_id=-1,
             return acc, auc
 
     best_val_metric = 0
-    for epoch in range(1, epochs + 1):
-        # 记录训练开始时间
-        epoch_start_time = time.time()
-        
+    for epoch in range(epochs):
+        epoch_start = time.time()
         model.train()
         for x, y in train_loader:
             x, y = x.to(device), y.to(device)
@@ -321,10 +340,9 @@ def test_linear_baseline(dataset="creditcard", gpu_id=-1,
         
         val_metric1, val_metric2 = evaluate(val_loader)
         
-        # 计算并记录训练时间
-        epoch_end_time = time.time()
-        epoch_duration = epoch_end_time - epoch_start_time
-        print(f'Epoch {epoch} time consumption: {epoch_duration:.2f}s')
+        # 训练循环结束
+        epoch_end = time.time()
+        logger.info(f"Epoch {epoch+1}/{epochs} 耗时: {epoch_end - epoch_start:.2f} 秒")
         
         if is_regression:
             print(f"Epoch {epoch}: val_mse={val_metric1:.4f}, val_r2={val_metric2:.4f}")
@@ -347,22 +365,22 @@ if __name__ == "__main__":
     import argparse
     
     parser = argparse.ArgumentParser(description='Linear Regression/Logistic Regression Baseline')
-    parser.add_argument('--dataset', type=str, default='creditcard', 
-                       choices=['creditcard', 'synthetic', 'adult', 'cardio', 'diamonds'],
+    parser.add_argument('--dataset', type=str, default='housesale',
+                       choices=['creditcard', 'synthetic', 'adult', 'cardio', 'diamonds', 'diamonds_mixed', 'housing', 'elevator', 'housesale'],
                        help='数据集选择')
     parser.add_argument('--gpu_id', type=int, default=-1, 
                        help='GPU编号，-1表示自动选择')
-    parser.add_argument('--batch_size', type=int, default=64,
+    parser.add_argument('--batch_size', type=int, default=512,
                        help='训练批次大小')
-    parser.add_argument('--val_batch_size', type=int, default=1024, 
+    parser.add_argument('--val_batch_size', type=int, default=512,
                        help='验证批次大小')
-    parser.add_argument('--epochs', type=int, default=50,
+    parser.add_argument('--epochs', type=int, default=100,
                        help='训练轮数')
     parser.add_argument('--lr', type=float, default=1e-4,
                        help='学习率')
     parser.add_argument('--num_workers', type=int, default=4, 
                        help='数据加载进程数')
-    parser.add_argument('--lambda_l1', type=float, default=5e-5,
+    parser.add_argument('--lambda_l1', type=float, default=5e-2,
                        help='L1正则化系数')
     
     args = parser.parse_args()

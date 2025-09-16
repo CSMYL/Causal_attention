@@ -9,13 +9,18 @@ from baseline.baseline_datasets import (
     load_synthetic_baseline_dataset,
     load_adult_baseline_dataset,
     load_cardio_baseline_dataset,
-    load_diamonds_baseline_dataset
+    load_diamonds_baseline_dataset,
+    load_diamonds_mixed_baseline_dataset,
+    load_housing_baseline_dataset,
+    load_elevator_baseline_dataset,
+    load_housesale_baseline_dataset
 )
 from torch.utils.data import DataLoader, random_split
 import logging
 import matplotlib.pyplot as plt
 import numpy as np
 import argparse
+import time
 
 print(f"PyTorch版本: {torch.__version__}")
 
@@ -69,8 +74,20 @@ def test_transformer_baseline(prefix="", dataset="creditcard", num_heads=4, num_
     elif dataset.lower() == "diamonds":
         dataset_obj, v, num_classes_dict, target_idx = load_diamonds_baseline_dataset()
         dataset_name = "Diamonds"
+    elif dataset.lower() == "diamonds_mixed":
+        dataset_obj, v, num_classes_dict, target_idx = load_diamonds_mixed_baseline_dataset()
+        dataset_name = "DiamondsMixed"
+    elif dataset.lower() == "housing":
+        dataset_obj, v, num_classes_dict, target_idx = load_housing_baseline_dataset()
+        dataset_name = "Housing"
+    elif dataset.lower() == "elevator":
+        dataset_obj, v, num_classes_dict, target_idx = load_elevator_baseline_dataset()
+        dataset_name = "Elevator"
+    elif dataset.lower() == "housesale":
+        dataset_obj, v, num_classes_dict, target_idx = load_housesale_baseline_dataset()
+        dataset_name = "Housesale"
     else:
-        raise ValueError(f"不支持的数据集: {dataset}，支持的数据集: creditcard, synthetic, adult, cardio, diamonds")
+        raise ValueError(f"不支持的数据集: {dataset}，支持的数据集: creditcard, synthetic, adult, cardio, diamonds, diamonds_mixed, housing, elevator, housesale")
     
     # 确保v是torch.Tensor类型并移到正确的设备上
     if not isinstance(v, torch.Tensor):
@@ -107,8 +124,8 @@ def test_transformer_baseline(prefix="", dataset="creditcard", num_heads=4, num_
     
     # 创建数据加载器
     train_loader = DataLoader(train_dataset, batch_size=64, shuffle=True)
-    val_loader = DataLoader(val_dataset, batch_size=256, shuffle=False)
-    test_loader = DataLoader(test_dataset, batch_size=256, shuffle=False)
+    val_loader = DataLoader(val_dataset, batch_size=64, shuffle=False)
+    test_loader = DataLoader(test_dataset, batch_size=64, shuffle=False)
     
     logger.info(f"原始数据集大小: {total_size}")
     logger.info(f"训练集大小: {len(train_dataset)} ({len(train_dataset)/total_size*100:.1f}%)")
@@ -338,9 +355,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='Transformer baseline测试')
     parser.add_argument('--prefix', type=str, default='', 
                        help='结果文件的前缀，用于区分不同的实验（默认：无前缀）')
-    parser.add_argument('--dataset', type=str, default='cardio',
-                       choices=['creditcard', 'synthetic', 'adult', 'cardio', 'diamonds'],
-                       help='选择数据集：creditcard, synthetic, adult, cardio, diamonds（默认：diamonds）')
+    parser.add_argument('--dataset', type=str, default='adult',
+                       choices=['creditcard', 'synthetic', 'adult', 'cardio', 'diamonds', 'diamonds_mixed', 'housing', 'elevator', 'housesale'],
+                       help='选择数据集：creditcard, synthetic, adult, cardio, diamonds, diamonds_mixed, housing, elevator, housesale（默认：adult）')
     parser.add_argument('--num_heads', type=int, default=4, 
                        help='多头注意力的头数（默认：4）')
     parser.add_argument('--num_layers', type=int, default=1, 

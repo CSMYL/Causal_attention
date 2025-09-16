@@ -17,7 +17,11 @@ from baseline.baseline_datasets import (
     load_synthetic_baseline_dataset,
     load_adult_baseline_dataset,
     load_cardio_baseline_dataset,
-    load_diamonds_baseline_dataset
+    load_diamonds_baseline_dataset,
+    load_diamonds_mixed_baseline_dataset,
+    load_housing_baseline_dataset,
+    load_elevator_baseline_dataset,
+    load_housesale_baseline_dataset
 )
 
 def convert_dataset_to_numpy(dataset, v, target_idx):
@@ -83,6 +87,18 @@ def test_tabtransformer_baseline(dataset="creditcard", d_token=64, n_heads=8, n_
     elif dataset.lower() == "diamonds":
         dataset_obj, v, num_classes_dict, target_idx = load_diamonds_baseline_dataset()
         dataset_name = "Diamonds"
+    elif dataset.lower() == "diamonds_mixed":
+        dataset_obj, v, num_classes_dict, target_idx = load_diamonds_mixed_baseline_dataset()
+        dataset_name = "DiamondsMixed"
+    elif dataset.lower() == "housing":
+        dataset_obj, v, num_classes_dict, target_idx = load_housing_baseline_dataset()
+        dataset_name = "Housing"
+    elif dataset.lower() == "elevator":
+        dataset_obj, v, num_classes_dict, target_idx = load_elevator_baseline_dataset()
+        dataset_name = "Elevator"
+    elif dataset.lower() == "housesale":
+        dataset_obj, v, num_classes_dict, target_idx = load_housesale_baseline_dataset()
+        dataset_name = "Housesale"
     else:
         raise ValueError(f"不支持的数据集: {dataset}")
 
@@ -143,13 +159,6 @@ def test_tabtransformer_baseline(dataset="creditcard", d_token=64, n_heads=8, n_
     val_loader = DataLoader(val_ds, batch_size=val_batch_size, shuffle=False, num_workers=num_workers)
     test_loader = DataLoader(test_ds, batch_size=val_batch_size, shuffle=False, num_workers=num_workers)
 
-    # 强制使用GPU
-    if torch.cuda.is_available():
-        device = torch.device('cuda')
-        logger.info(f"强制使用GPU: {torch.cuda.get_device_name()}")
-    else:
-        device = torch.device('cpu')
-        logger.info("GPU不可用，使用CPU")
 
     # 计算连续特征的均值和标准差用于归一化
     if num_cont > 0:
@@ -208,18 +217,17 @@ def test_tabtransformer_baseline(dataset="creditcard", d_token=64, n_heads=8, n_
     def evaluate(loader):
         model.eval()
         all_labels, all_predictions = [], []
+        infer_start = time.time()
         with torch.no_grad():
             for x_categ, x_cont, y in loader:
                 x_categ, x_cont, y = x_categ.to(device), x_cont.to(device), y.to(device)
-                predictions = model(x_categ, x_cont).squeeze(-1)
-                
-                # 检查预测值是否包含NaN
-                if torch.isnan(predictions).any():
-                    logger.warning("评估时发现NaN预测值，使用0替换")
-                    predictions = torch.nan_to_num(predictions, nan=0.0)
-                
+                preds = model(x_categ, x_cont).squeeze(-1)
                 all_labels.append(y.cpu().numpy())
-                all_predictions.append(predictions.cpu().numpy())
+                all_predictions.append(preds.cpu().numpy())
+        infer_end = time.time()
+        infer_time = infer_end - infer_start
+        num_samples = len(loader.dataset)
+        logger.info(f"推理总耗时: {infer_time:.2f} 秒，平均每样本: {infer_time/num_samples:.4f} 秒")
         all_labels = np.concatenate(all_labels)
         all_predictions = np.concatenate(all_predictions)
         
@@ -243,10 +251,8 @@ def test_tabtransformer_baseline(dataset="creditcard", d_token=64, n_heads=8, n_
             return acc, auc
 
     best_val_metric = 0
-    for epoch in range(1, epochs + 1):
-        # 记录训练开始时间
-        epoch_start_time = time.time()
-        
+    for epoch in range(epochs):
+        epoch_start = time.time()
         model.train()
         for x_categ, x_cont, y in train_loader:
             x_categ, x_cont, y = x_categ.to(device), x_cont.to(device), y.to(device)
@@ -255,14 +261,14 @@ def test_tabtransformer_baseline(dataset="creditcard", d_token=64, n_heads=8, n_
             
             # 检查预测值是否包含NaN
             if torch.isnan(predictions).any():
-                logger.warning(f"Epoch {epoch}: 预测值包含NaN，跳过此batch")
+                logger.warning(f"Epoch {epoch+1}/{epochs}: 预测值包含NaN，跳过此batch")
                 continue
                 
             loss = criterion(predictions, y)
             
             # 检查损失值是否包含NaN
             if torch.isnan(loss):
-                logger.warning(f"Epoch {epoch}: 损失值为NaN，跳过此batch")
+                logger.warning(f"Epoch {epoch+1}/{epochs}: 损失值为NaN，跳过此batch")
                 continue
                 
             loss.backward()
@@ -274,19 +280,18 @@ def test_tabtransformer_baseline(dataset="creditcard", d_token=64, n_heads=8, n_
         
         val_metric1, val_metric2 = evaluate(val_loader)
         
-        # 计算并记录训练时间
-        epoch_end_time = time.time()
-        epoch_duration = epoch_end_time - epoch_start_time
-        print(f'Epoch {epoch} time consumption: {epoch_duration:.2f}s')
+        # 训练循环结束
+        epoch_end = time.time()
+        logger.info(f"Epoch {epoch+1}/{epochs} 耗时: {epoch_end - epoch_start:.2f} 秒")
         
         if is_regression:
-            print(f"Epoch {epoch}: val_mse={val_metric1:.4f}, val_r2={val_metric2:.4f}")
+            print(f"Epoch {epoch+1}: val_mse={val_metric1:.4f}, val_r2={val_metric2:.4f}")
             # 对于回归任务，R2越高越好
             if val_metric2 > best_val_metric:
                 best_val_metric = val_metric2
                 torch.save(model.state_dict(), "best_tabtransformer.pth")
         else:
-            print(f"Epoch {epoch}: val_acc={val_metric1:.4f}, val_auc={val_metric2:.4f}")
+            print(f"Epoch {epoch+1}: val_acc={val_metric1:.4f}, val_auc={val_metric2:.4f}")
             # 对于分类任务，AUC越高越好
             if val_metric2 > best_val_metric:
                 best_val_metric = val_metric2
@@ -305,8 +310,8 @@ if __name__ == "__main__":
     import argparse
     
     parser = argparse.ArgumentParser(description='TabTransformer Baseline')
-    parser.add_argument('--dataset', type=str, default='creditcard', 
-                       choices=['creditcard', 'synthetic', 'adult', 'cardio', 'diamonds'],
+    parser.add_argument('--dataset', type=str, default='housesale',
+                       choices=['creditcard', 'synthetic', 'adult', 'cardio', 'diamonds', 'diamonds_mixed', 'housing', 'elevator', 'housesale'],
                        help='数据集选择')
     parser.add_argument('--d_token', type=int, default=64, 
                        help='Token维度/嵌入维度')
@@ -320,7 +325,7 @@ if __name__ == "__main__":
                        help='训练批次大小')
     parser.add_argument('--val_batch_size', type=int, default=1024, 
                        help='验证批次大小')
-    parser.add_argument('--epochs', type=int, default=20, 
+    parser.add_argument('--epochs', type=int, default=30,
                        help='训练轮数')
     parser.add_argument('--lr', type=float, default=1e-3, 
                        help='学习率')

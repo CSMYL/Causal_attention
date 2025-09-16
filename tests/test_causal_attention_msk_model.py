@@ -8,7 +8,12 @@ from datasets.synthetic_dataset import load_synthetic_reconstruct_dataset
 from datasets.adult_dataset import load_adult_reconstruct_dataset
 from datasets.cardio_dataset import load_cardio_reconstruct_dataset
 from datasets.diamonds_dataset import load_diamonds_reconstruct_dataset
+from datasets.diamonds_mixed_dataset import load_diamonds_mixed_reconstruct_dataset
+from datasets.housing_dataset import load_housing_reconstruct_dataset
+from datasets.elevator_dataset import load_elevator_reconstruct_dataset
+from datasets.housesale_dataset import load_housesale_reconstruct_dataset
 from torch.utils.data import DataLoader, random_split
+# 默认导入train_msk_model，但可以通过参数动态选择
 from utils.train_msk_utils import train_msk_model
 import logging
 import matplotlib.pyplot as plt
@@ -19,6 +24,46 @@ from sklearn.metrics import accuracy_score, precision_recall_fscore_support, roc
 import argparse
 
 print(f"PyTorch版本: {torch.__version__}")
+
+# 使用不同版本的模型
+def get_model_class(model_source="models.causal_attention_msk_model"):
+    """
+    根据model_source动态导入模型类
+    
+    Args:
+        model_source: 模型模块路径，默认为"models.causal_attention_msk_model"
+    
+    Returns:
+        模型类
+    """
+    try:
+        # 动态导入模块，类名固定为CausalAttentionMskModel
+        module = __import__(model_source, fromlist=['CausalAttentionMskModel'])
+        return getattr(module, 'CausalAttentionMskModel')
+    except ImportError as e:
+        raise ImportError(f"无法导入模型模块 {model_source}: {e}")
+    except AttributeError as e:
+        raise AttributeError(f"模块 {model_source} 中没有找到CausalAttentionMskModel类: {e}")
+
+def get_train_function(train_source="utils.train_msk_utils"):
+    """
+    根据train_source动态导入训练函数
+    
+    Args:
+        train_source: 训练模块路径，默认为"utils.train_msk_utils"
+    
+    Returns:
+        训练函数
+    """
+    try:
+        # 动态导入模块，函数名固定为train_msk_model
+        module = __import__(train_source, fromlist=['train_msk_model'])
+        return getattr(module, 'train_msk_model')
+    except ImportError as e:
+        raise ImportError(f"无法导入训练模块 {train_source}: {e}")
+    except AttributeError as e:
+        raise AttributeError(f"模块 {train_source} 中没有找到train_msk_model函数: {e}")
+
 
 def evaluate_prediction_accuracy(model, data_loader, target_idx, device, v=None):
     """
@@ -131,7 +176,9 @@ def test_causal_attention_msk_model(prefix="", dataset="creditcard", num_heads=4
                                    alpha=1.0, beta=1.0, regression_weight=1.0,
                                    recon_update_strategy=(4, 5, 0), pred_update_strategy=(4, 5, 0),
                                    optimizer_name='adam', scheduler_name='reduce_on_plateau',
-                                   d_model=64, dropout=0.1, batch_size=128):
+                                   d_model=64, dropout=0.1, batch_size=128, binary_mask_path=None, 
+                                   model_source="models.causal_attention_msk_model", train_source="utils.train_msk_utils",
+                                   seed=42):
     """
     测试因果注意力MSK模型
     
@@ -140,8 +187,8 @@ def test_causal_attention_msk_model(prefix="", dataset="creditcard", num_heads=4
         dataset (str): 数据集选择，支持 "creditcard" 或 "synthetic"
     """
     # 设置随机种子，确保结果可复现
-    torch.manual_seed(42)
-    np.random.seed(42)
+    torch.manual_seed(seed)
+    np.random.seed(seed)
     
     # 设置日志
     logging.basicConfig(level=logging.INFO)
@@ -178,8 +225,20 @@ def test_causal_attention_msk_model(prefix="", dataset="creditcard", num_heads=4
     elif dataset.lower() == "diamonds":
         dataset_obj, v, num_classes_dict = load_diamonds_reconstruct_dataset()
         dataset_name = "Diamonds"
+    elif dataset.lower() == "diamonds_mixed":
+        dataset_obj, v, num_classes_dict = load_diamonds_mixed_reconstruct_dataset()
+        dataset_name = "DiamondsMixed"
+    elif dataset.lower() == "housing":
+        dataset_obj, v, num_classes_dict = load_housing_reconstruct_dataset()
+        dataset_name = "Housing"
+    elif dataset.lower() == "elevator":
+        dataset_obj, v, num_classes_dict = load_elevator_reconstruct_dataset()
+        dataset_name = "Elevator"
+    elif dataset.lower() == "housesale":
+        dataset_obj, v, num_classes_dict = load_housesale_reconstruct_dataset()
+        dataset_name = "Housesale"
     else:
-        raise ValueError(f"不支持的数据集: {dataset}，支持的数据集: creditcard, synthetic, adult, cardio, diamonds")
+        raise ValueError(f"不支持的数据集: {dataset}，支持的数据集: creditcard, synthetic, adult, cardio, diamonds, diamonds_mixed, housing, elevator, housesale")
     
     # 确保v是torch.Tensor类型并移到正确的设备上
     if not isinstance(v, torch.Tensor):
@@ -237,9 +296,17 @@ def test_causal_attention_msk_model(prefix="", dataset="creditcard", num_heads=4
         threshold_multiplier=1.1
     ).to(device)
     
+    # 动态导入模型类
+    logger.info(f"\n从 {model_source} 导入模型类...")
+    ModelClass = get_model_class(model_source)
+    
+    # 动态导入训练函数
+    logger.info(f"\n从 {train_source} 导入训练函数...")
+    train_function = get_train_function(train_source)
+    
     # 初始化模型
     logger.info("\n初始化因果注意力MSK模型...")
-    model = CausalAttentionMskModel(
+    model = ModelClass(
         v=v,  # 特征类型向量
         num_classes_dict=num_classes_dict,
         d_model=d_model,
@@ -257,7 +324,7 @@ def test_causal_attention_msk_model(prefix="", dataset="creditcard", num_heads=4
     
     # 训练模型
     logger.info("\n开始训练模型...")
-    trained_model = train_msk_model(
+    trained_model = train_function(
         model=model,
         train_loader=train_loader,
         val_loader=val_loader,
@@ -284,7 +351,8 @@ def test_causal_attention_msk_model(prefix="", dataset="creditcard", num_heads=4
         # 其他参数
         device=device,
         save_dir=f'checkpoints_causal_msk_{prefix}' if prefix else 'checkpoints_causal_msk',  # 保存模型到新目录
-        log_interval=100
+        log_interval=100,
+        binary_mask_path=binary_mask_path
     )
     
     # 评估模型性能
@@ -428,14 +496,14 @@ if __name__ == "__main__":
     # 基本参数
     parser.add_argument('--prefix', type=str, default='', 
                        help='结果文件的前缀，用于区分不同的实验（默认：无前缀）')
-    parser.add_argument('--dataset', type=str, default='cardio',
-                       choices=['creditcard', 'synthetic', 'adult', 'cardio', 'diamonds'],
-                       help='选择数据集：creditcard, synthetic, adult, cardio, diamonds（默认：cardio）')
+    parser.add_argument('--dataset', type=str, default='housesale',
+                       choices=['creditcard', 'synthetic', 'adult', 'cardio', 'diamonds', 'diamonds_mixed', 'housing', 'elevator', 'housesale'],
+                       help='选择数据集：creditcard, synthetic, adult, cardio, diamonds, diamonds_mixed, housing, elevator, housesale（默认：diamonds）')
     parser.add_argument('--gpu_id', type=int, default=-1, 
                        help='指定GPU编号，-1表示使用默认GPU，-2表示强制使用CPU（默认：-1）')
     
     # 模型架构参数
-    parser.add_argument('--d_model', type=int, default=64, 
+    parser.add_argument('--d_model', type=int, default=64,
                        help='模型维度（默认：64）')
     parser.add_argument('--num_heads', type=int, default=4, 
                        help='多头注意力的头数（默认：4）')
@@ -445,13 +513,13 @@ if __name__ == "__main__":
                        help='Dropout率（默认：0.1）')
     
     # 训练参数
-    parser.add_argument('--learning_rate', type=float, default=1e-3,
+    parser.add_argument('--learning_rate', type=float, default=1e-4,
                        help='学习率（默认：1e-3）')
     parser.add_argument('--weight_decay', type=float, default=1e-5, 
                        help='权重衰减（默认：1e-5）')
     parser.add_argument('--num_epochs', type=int, default=100, 
                        help='训练轮数（默认：100）')
-    parser.add_argument('--patience', type=int, default=10, 
+    parser.add_argument('--patience', type=int, default=100,
                        help='早停耐心值（默认：10）')
     parser.add_argument('--batch_size', type=int, default=64,
                        help='批次大小（默认：32）')
@@ -465,18 +533,33 @@ if __name__ == "__main__":
                        help='学习率调度器：reduce_on_plateau, cosine（默认：reduce_on_plateau）')
     
     # 损失权重参数
-    parser.add_argument('--alpha', type=float, default=0.01,
+    parser.add_argument('--alpha', type=float, default= 1,
                        help='重建损失权重（默认：1.0）')
-    parser.add_argument('--beta', type=float, default=0.0001,
+    parser.add_argument('--beta', type=float, default=0.001,
                        help='稀疏性和DAG损失权重（默认：1.0）')
     parser.add_argument('--regression_weight', type=float, default=5.0,
                        help='回归任务损失权重，用于平衡回归和分类任务的量纲差距（默认：1.0）')
     
     # 更新策略参数
-    parser.add_argument('--recon_update_strategy', nargs=3, type=int, default=[2, 5, 1],
+    parser.add_argument('--recon_update_strategy', nargs=3, type=int, default=[2, 10, 1],
                        help='reconstruction链路更新策略 (num interval offset)（默认：[4, 5, 0]）')
-    parser.add_argument('--pred_update_strategy', nargs=3, type=int, default=[3, 5, 0],
+    parser.add_argument('--pred_update_strategy', nargs=3, type=int, default=[8, 10, 0],
                        help='prediction链路更新策略 (num interval offset)（默认：[4, 5, 0]）')
+    
+    # 存储参数
+    parser.add_argument('--binary_mask_path', type=str, default=None,
+                       help='存储binary_adj的文件路径，如果为None则不存储（默认：None）')
+    
+    # 模型来源参数
+    parser.add_argument('--model_source', type=str, default='models.causal_attention_msk_model',
+                       help='模型来源模块路径，例如：models.causal_attention_msk_model（默认：models.causal_attention_msk_model）')
+    
+    # 训练函数来源参数
+    parser.add_argument('--train_source', type=str, default='utils.train_msk_utils',
+                       help='训练函数来源模块路径，例如：utils.train_msk_utils（默认：utils.train_msk_utils）')
+    
+    # 全局随机种子参数
+    parser.add_argument('--seed', type=int, default=42, help='全局随机种子（默认：42）')
     
     # 解析命令行参数
     args = parser.parse_args()
@@ -487,6 +570,8 @@ if __name__ == "__main__":
     print(f"实验前缀: {args.prefix if args.prefix else '无'}")
     print(f"数据集: {args.dataset}")
     print(f"GPU编号: {args.gpu_id}")
+    print(f"模型来源: {args.model_source}")
+    print(f"训练函数来源: {args.train_source}")
     print("-" * 30)
     print("模型架构参数:")
     print(f"  模型维度: {args.d_model}")
@@ -516,6 +601,7 @@ if __name__ == "__main__":
     print("=" * 60)
     
     # 运行测试
+    seed = args.seed
     results = test_causal_attention_msk_model(
         prefix=args.prefix, 
         dataset=args.dataset, 
@@ -535,6 +621,10 @@ if __name__ == "__main__":
         scheduler_name=args.scheduler,
         d_model=args.d_model,
         dropout=args.dropout,
-        batch_size=args.batch_size
+        batch_size=args.batch_size,
+        binary_mask_path=args.binary_mask_path,
+        model_source=args.model_source,
+        train_source=args.train_source,
+        seed=seed
     )
     print("Causal Attention MSK Model test completed!")

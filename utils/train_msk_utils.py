@@ -41,7 +41,7 @@ class EarlyStopping:
             self.best_loss = current_loss
             self.counter = 0
 
-def get_nodes_at_distance(adj_matrix, target_idx, max_distance=3, threshold=0.45):
+def get_nodes_at_distance(adj_matrix, target_idx, max_distance=3, threshold=0.45, binary_mask_path=None):
     """
     计算到target距离为1、2、3的节点
     
@@ -50,12 +50,28 @@ def get_nodes_at_distance(adj_matrix, target_idx, max_distance=3, threshold=0.45
         target_idx: 目标节点索引
         max_distance: 最大距离
         threshold: 阈值，用于二值化邻接矩阵
+        binary_mask_path: 存储binary_adj的文件路径，如果为None则不存储
         
     Returns:
         dict: {0: [target], 1: [节点列表], 2: [节点列表], 3: [节点列表]}
     """
-    # 以threshold为阈值处理mask矩阵
-    binary_adj = (adj_matrix > threshold).float()
+    # 以threshold为阈值处理mask矩阵，并转置以获得正确的有向图邻接矩阵
+    binary_adj = (adj_matrix > threshold).float().t()  # 转置以获得正确的方向
+    
+    # 如果指定了存储路径，则保存binary_adj
+    if binary_mask_path is not None:
+        import os
+        # 确保目录存在
+        os.makedirs(os.path.dirname(binary_mask_path) if os.path.dirname(binary_mask_path) else '.', exist_ok=True)
+        
+        # 将binary_adj转换为numpy数组并保存
+        binary_adj_np = binary_adj.detach().cpu().numpy()
+        
+        # 以追加模式写入文件
+        with open(binary_mask_path, 'a') as f:
+            f.write(f"Binary Adj Matrix (threshold={threshold}):\n")
+            f.write(str(binary_adj_np))
+            f.write("\n" + "="*50 + "\n")
     
     num_features = adj_matrix.shape[0]
     distances = {i: [] for i in range(max_distance + 1)}  # 包含距离0
@@ -109,7 +125,7 @@ def notears_dag_loss(adj_matrix):
     Z_in = torch.eye(d, device=adj_matrix.device)
     coff = 1.0
     
-    for i in range(1, 10):
+    for i in range(1, 5):
         Z_in = torch.matmul(Z_in, Z)
         dag_l = dag_l + (1.0 / coff) * torch.trace(Z_in)
         coff = coff * (i + 1)
@@ -246,7 +262,7 @@ def compute_auc_score(model, data_loader, target_idx, device, v=None):
     return auc
 
 def compute_loss(model, x, y, v, num_classes_dict, alpha=1.0, beta=1.0, regression_weight=1.0, device='cuda', 
-                prediction_target=None, prediction_idx=None, mask_positions=None, task_type='reconstruction', mask=None):
+                prediction_target=None, prediction_idx=None, mask_positions=None, task_type='reconstruction', mask=None, binary_mask_path=None):
     """
     计算总损失，包括重建损失、稀疏性损失、DAG约束损失和预测损失（可选）
     
@@ -275,24 +291,26 @@ def compute_loss(model, x, y, v, num_classes_dict, alpha=1.0, beta=1.0, regressi
     # 计算重建损失
     reconstruction_loss = torch.tensor(0.0, device=x.device, requires_grad=True)
     if task_type == 'reconstruction' and mask_positions is not None:
-        # 只计算被mask位置的损失
-        for b in range(x.size(0)):
-            for pos in mask_positions[b]:
-                if pos < len(outputs) and outputs[pos] is not None:
-                    if v[pos] == 0:  # 连续特征
-                        target = y[b, pos:pos+1] if outputs[pos].dim() > 1 else y[b, pos]
-                        # 确保target和outputs[pos][b:b+1]的尺寸匹配
-                        if outputs[pos].dim() > 1:
-                            loss = F.mse_loss(outputs[pos][b:b+1], target)
-                        else:
-                            loss = F.mse_loss(outputs[pos][b:b+1].squeeze(), target)
-                        # 为回归任务添加权重
-                        loss = loss * regression_weight
-                        reconstruction_loss = reconstruction_loss + loss
-                    else:  # 分类特征
-                        loss = F.cross_entropy(outputs[pos][b:b+1], y[b:b+1, pos].long())
-                        reconstruction_loss = reconstruction_loss + loss
-        reconstruction_loss = reconstruction_loss / x.size(0)  # 对batch取平均
+        # 每个batch只mask一列，所有样本使用相同的mask位置
+        mask_pos = mask_positions[0, 0].item()  # 获取mask的位置
+        
+        if mask_pos < len(outputs) and outputs[mask_pos] is not None:
+            if v[mask_pos] == 0:  # 连续特征
+                target = y[:, mask_pos:mask_pos+1] if outputs[mask_pos].dim() > 1 else y[:, mask_pos]
+                # 确保target和outputs[mask_pos]的尺寸匹配
+                if outputs[mask_pos].dim() > 1:
+                    loss = F.mse_loss(outputs[mask_pos], target)
+                else:
+                    loss = F.mse_loss(outputs[mask_pos].squeeze(), target)
+                # 为回归任务添加权重
+                loss = loss * regression_weight
+                reconstruction_loss = loss
+            else:  # 分类特征
+                # 获取该特征的类别数
+                num_classes = num_classes_dict.get(mask_pos, 2)  # 默认为2类
+                # 计算CE loss并除以log(C)来平衡不同类别数的梯度
+                loss = F.cross_entropy(outputs[mask_pos], y[:, mask_pos].long()) / torch.log(torch.tensor(num_classes, dtype=torch.float32, device=x.device))
+                reconstruction_loss = loss
     elif task_type == 'reconstruction':
         # 计算所有位置的损失（向后兼容）
         for i, output in enumerate(outputs):
@@ -303,7 +321,10 @@ def compute_loss(model, x, y, v, num_classes_dict, alpha=1.0, beta=1.0, regressi
                 loss = loss * regression_weight
                 reconstruction_loss = reconstruction_loss + loss
             else:  # 分类特征
-                loss = F.cross_entropy(output, y[:, i].long())
+                # 获取该特征的类别数
+                num_classes = num_classes_dict.get(i, 2)  # 默认为2类
+                # 计算CE loss并除以log(C)来平衡不同类别数的梯度
+                loss = F.cross_entropy(output, y[:, i].long()) / torch.log(torch.tensor(num_classes, dtype=torch.float32, device=x.device))
                 reconstruction_loss = reconstruction_loss + loss
     
     # 计算稀疏性损失（使用group lasso，按每个节点的出度分组）
@@ -339,14 +360,20 @@ def compute_loss(model, x, y, v, num_classes_dict, alpha=1.0, beta=1.0, regressi
                     # 单值输出，使用BCEWithLogitsLoss（自动应用sigmoid）
                     prediction_loss = F.binary_cross_entropy_with_logits(prediction.squeeze(-1), prediction_target.squeeze(-1).float())
                 else:
-                    # 多值输出 [B, 2]，使用CrossEntropy（自动应用softmax）
-                    prediction_loss = F.cross_entropy(prediction, prediction_target.squeeze(-1).long())
+                    # 多值输出 [B, num_classes]，使用CrossEntropy（自动应用softmax）
+                    # 获取预测目标的类别数
+                    num_classes = prediction.size(-1)
+                    # 计算CE loss并除以log(C)来平衡不同类别数的梯度
+                    prediction_loss = F.cross_entropy(prediction, prediction_target.squeeze(-1).long()) / torch.log(torch.tensor(num_classes, dtype=torch.float32, device=x.device))
         else:
             # 默认按分类处理
             if prediction.size(-1) == 1:
                 prediction_loss = F.binary_cross_entropy_with_logits(prediction.squeeze(-1), prediction_target.squeeze(-1).float())
             else:
-                prediction_loss = F.cross_entropy(prediction, prediction_target.squeeze(-1).long())
+                # 获取预测目标的类别数
+                num_classes = prediction.size(-1)
+                # 计算CE loss并除以log(C)来平衡不同类别数的梯度
+                prediction_loss = F.cross_entropy(prediction, prediction_target.squeeze(-1).long()) / torch.log(torch.tensor(num_classes, dtype=torch.float32, device=x.device))
     
     # 为CausalPredictor的feature_weights参数手动计算L2正则化
     feature_weights_l2_loss = torch.tensor(0.0, device=x.device, requires_grad=True)
@@ -355,7 +382,8 @@ def compute_loss(model, x, y, v, num_classes_dict, alpha=1.0, beta=1.0, regressi
         
         if mask is not None and prediction_idx is not None:
             # 计算到target的距离
-            distances = get_nodes_at_distance(mask[0], prediction_idx, max_distance=3, threshold=0.4)
+            max_distance = 5
+            distances = get_nodes_at_distance(mask[0], prediction_idx, max_distance=max_distance, threshold=0.5, binary_mask_path=binary_mask_path)
             
             # 创建距离权重向量 [num_features]
             num_features = model.predictor.feature_weights.shape[0]
@@ -378,7 +406,6 @@ def compute_loss(model, x, y, v, num_classes_dict, alpha=1.0, beta=1.0, regressi
                             assigned_nodes.add(node)
             
             # 没有计算距离的点的距离视为n+1（这里n=3）
-            max_distance = 3
             for node in range(num_features):
                 if node not in assigned_nodes:
                     distance_weights[node] = 1.0 * (max_distance + 1)  # 距离为4
@@ -436,24 +463,21 @@ def should_update_batch(batch_idx, update_strategy):
         # 更新后num个batch（从interval-num开始）
         return position_in_interval >= (interval - num)
 
-def generate_random_mask_positions(batch_size, num_features, num_masked=2, device='cuda'):
+def generate_random_mask_positions(batch_size, num_features, device='cuda'):
     """
-    生成随机的mask位置
+    生成随机的mask位置（每个batch只mask一列）
     
     Args:
         batch_size: batch大小
         num_features: 特征数量
-        num_masked: 每个样本mask的特征数量
         device: 设备
         
     Returns:
-        torch.Tensor: shape为[batch_size, num_masked]的mask位置
+        torch.Tensor: shape为[batch_size, 1]的mask位置
     """
-    mask_positions = torch.zeros(batch_size, num_masked, dtype=torch.long, device=device)
-    for b in range(batch_size):
-        # 随机选择num_masked个不重复的位置
-        positions = torch.randperm(num_features, device=device)[:num_masked]
-        mask_positions[b] = positions
+    # 为整个batch生成一个随机位置，所有样本使用相同的mask位置
+    mask_position = torch.randint(0, num_features, (1,), device=device)
+    mask_positions = mask_position.repeat(batch_size, 1)
     return mask_positions
 
 def train_msk_model(
@@ -483,7 +507,9 @@ def train_msk_model(
     # 其他参数
     device: str = 'cuda' if torch.cuda.is_available() else 'cpu',
     save_dir: Optional[str] = None,
-    log_interval: int = 10
+    log_interval: int = 10,
+    binary_mask_path: Optional[str] = None,  # 存储binary_adj的文件路径
+    log_infer_time: bool = True  # 是否输出推理时间
 ) -> nn.Module:
     """
     训练模型的主函数，支持重建和预测任务（MSK版本）
@@ -554,8 +580,6 @@ def train_msk_model(
     # 早停
     early_stopping = EarlyStopping(patience=patience, mask_generator=model.mask_generator, use_prediction_loss=True)
     
-
-    
     # 训练循环
     for epoch in range(num_epochs):
         # 更新参数
@@ -583,10 +607,10 @@ def train_msk_model(
             
             # 训练阶段
             # 1. 先进行重建任务
-            mask_positions = generate_random_mask_positions(data.size(0), data.size(1), num_masked=1, device=device)
+            mask_positions = generate_random_mask_positions(data.size(0), data.size(1), device=device)
             
-            # 检查是否应该更新reconstruction链路
-            should_update_recon = should_update_batch(batch_idx, recon_update_strategy)
+            # 检查是否应该更新reconstruction链路（在第10个epoch后停止更新）
+            should_update_recon = should_update_batch(batch_idx, recon_update_strategy) and epoch < 15
             
             if should_update_recon:
                 optimizer.zero_grad()
@@ -636,7 +660,7 @@ def train_msk_model(
                         model, data, target, v, num_classes_dict, 
                             alpha, beta, regression_weight, device,
                             batch_prediction_target, prediction_idx,
-                        task_type='prediction', mask=mask_pred
+                        task_type='prediction', mask=mask_pred, binary_mask_path=binary_mask_path
                     )
                     # 只使用预测损失进行反向传播
                     pred_loss_pred.backward()
@@ -662,10 +686,6 @@ def train_msk_model(
         epoch_duration = epoch_end_time - epoch_start_time
         logger.info(f'Epoch {epoch} time consumption: {epoch_duration:.2f}s')
             
-
-        
-
-        
         # 验证阶段
         model.eval()
         val_loss = 0
@@ -842,12 +862,10 @@ def train_msk_model(
         else:
             scheduler.step()
         
-
-        
         # 测试集评估（如果提供了测试集）
         test_results = None
         if test_loader is not None and prediction_idx is not None:
-            test_results = evaluate_test_set(model, test_loader, prediction_idx, device, v)
+            test_results = evaluate_test_set(model, test_loader, prediction_idx, device, v, log_infer_time)
         
         # 打印训练信息
         if prediction_idx is not None:
@@ -865,12 +883,12 @@ def train_msk_model(
             else:
                 # 分类任务输出
                 test_info = f'Test Acc: {test_results["acc"]:.4f} Test AUC: {test_results["auc"]:.4f}' if test_results else ''
-            logger.info(f'Epoch: {epoch}\t'
-                       f'Val Loss: {val_loss:.6f}\t'
-                       f'Train Acc: {train_accuracy:.4f}\t'
-                       f'Val Acc: {val_accuracy:.4f}\t'
-                       f'Val AUC: {val_auc:.4f}\t'
-                           f'{test_info}')
+                logger.info(f'Epoch: {epoch}\t'
+                            f'Val Loss: {val_loss:.6f}\t'
+                            f'Train Acc: {train_accuracy:.4f}\t'
+                            f'Val Acc: {val_accuracy:.4f}\t'
+                            f'Val AUC: {val_auc:.4f}\t'
+                            f'{test_info}')
         else:
             logger.info(f'Epoch: {epoch}\t'
                        f'Val Loss: {val_loss:.6f}\t'
@@ -906,7 +924,7 @@ def train_msk_model(
     
     return model 
 
-def evaluate_test_set(model, test_loader, target_idx, device, v=None):
+def evaluate_test_set(model, test_loader, target_idx, device, v=None, log_infer_time=False):
     """
     评估测试集性能，返回AUC、ACC（分类）或MSE（回归）
     
@@ -916,19 +934,26 @@ def evaluate_test_set(model, test_loader, target_idx, device, v=None):
         target_idx: 目标特征索引
         device: 设备
         v: 特征类型向量，用于判断目标特征类型
+        log_infer_time: 是否输出推理时间
     
     Returns:
         dict: 包含测试指标的字典
     """
+    import time
+    import logging
+    logger = logging.getLogger(__name__)
     model.eval()
     all_targets = []
     all_pred_probs = []
     all_pred_classes = []
     
+    # 统计推理时间
+    start_time = time.time()
+    num_samples = 0
     with torch.no_grad():
         for data, target in test_loader:
             data, target = data.to(device), target.to(device)
-            
+            num_samples += data.size(0)
             # 获取预测结果
             outputs, prediction, mask = model(data, target_idx=target_idx, task_type='prediction')
             pred = prediction.squeeze(-1)
@@ -962,6 +987,11 @@ def evaluate_test_set(model, test_loader, target_idx, device, v=None):
             all_pred_probs.extend(pred_probs.detach().cpu().numpy())
             all_pred_classes.extend(pred_classes.detach().cpu().numpy())
             all_targets.extend(target_values.cpu().numpy())
+    end_time = time.time()
+    total_time = end_time - start_time
+    avg_time = total_time / num_samples if num_samples > 0 else 0.0
+    if log_infer_time:
+        logger.info(f"[Test] 推理总耗时: {total_time:.4f}s, 平均每样本耗时: {avg_time*1000:.4f}ms")
     
     all_targets = np.array(all_targets)
     all_pred_probs = np.array(all_pred_probs)
